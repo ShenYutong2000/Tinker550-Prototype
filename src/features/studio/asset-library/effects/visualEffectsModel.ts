@@ -506,8 +506,10 @@ export function drawSpriteWithEffects(
   timeSec: number,
   rotateRad = 0,
   baseAlpha = 1,
-  sceneVisual?: { run: RunningVisual; time: number },
+  visual: boolean | { run: RunningVisual; time: number } = true,
 ) {
+  const sceneVisual = typeof visual === 'object' ? visual : undefined;
+  const loopDynamic = typeof visual === 'boolean' ? visual : true;
   let outcomeFrame = NEUTRAL_DYNAMIC_FRAME;
   if (sceneVisual) {
     const { run, time } = sceneVisual;
@@ -527,7 +529,7 @@ export function drawSpriteWithEffects(
   if (isHiddenByEffect(effects)) return;
 
   const staticOpacity = getStaticOpacity(effects);
-  const dyn = evaluateDynamicEffects(effects, timeSec, true);
+  const dyn = evaluateDynamicEffects(effects, timeSec, loopDynamic);
   const finalAlpha = Math.max(0, Math.min(1, baseAlpha * staticOpacity * dyn.opacityMul * outcomeFrame.opacityMul));
   if (finalAlpha <= 0.005) return;
 

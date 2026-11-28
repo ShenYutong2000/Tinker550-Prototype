@@ -16,18 +16,27 @@ import { COPY, type Language } from '../../../shared/i18n';
 import {
   assetCategorySupportsProperties,
   clampNumberValue,
+  coerceVariableValue,
   findVariableReferences,
   formatNumberRangeHint,
+  formatTimerSummary,
+  formatTimerUnitShort,
+  type PropertyScopeKind,
   type ScopedStateVariable,
   type StateVariable,
   type StateVariableType,
   type StateVariableValue,
 } from './stateModel';
-import type { BoardEdge, BoardNode } from '../design-board/studioModel';
+import {
+  getGroupDefId,
+  resolveGroupCode,
+  type BoardEdge,
+  type BoardNode,
+} from '../design-board/studioModel';
 import { PropertyEditorModal } from './PropertyEditorModal';
-import { ScopeCombobox } from './ScopeCombobox';
+import { ScopeCombobox, type ScopeGroupOption } from './ScopeCombobox';
 
-type FilterTab = 'all' | 'global' | 'assets';
+type FilterTab = 'all' | 'global' | 'group' | 'characters' | 'objects' | 'backgrounds';
 
 interface StateManagerPanelProps {
   lang: Language;
@@ -35,24 +44,26 @@ interface StateManagerPanelProps {
   scopedVariables: ScopedStateVariable[];
   nodes: BoardNode[];
   edges: BoardEdge[];
+  embedded?: boolean;
   onClose: () => void;
   onAddGlobalVariable: (variable: StateVariable) => void;
+  onAddGroupProperty: (groupId: string, variable: StateVariable) => void;
   onAddAssetProperty: (assetId: string, variable: StateVariable) => void;
   onUpdateVariable: (
-    scope: 'global' | 'asset',
-    assetId: string | undefined,
+    scope: PropertyScopeKind,
+    ownerId: string | undefined,
     variable: StateVariable,
   ) => void;
   onMoveVariableScope: (
-    fromScope: 'global' | 'asset',
-    fromAssetId: string | undefined,
-    toScope: 'global' | 'asset',
-    toAssetId: string | undefined,
+    fromScope: PropertyScopeKind,
+    fromOwnerId: string | undefined,
+    toScope: PropertyScopeKind,
+    toOwnerId: string | undefined,
     variable: StateVariable,
   ) => void;
   onDeleteVariable: (
-    scope: 'global' | 'asset',
-    assetId: string | undefined,
+    scope: PropertyScopeKind,
+    ownerId: string | undefined,
     variableId: string,
   ) => void;
   onUpdatePlayValue: (variableId: string, value: StateVariableValue) => void;
@@ -69,8 +80,10 @@ export function StateManagerPanel({
   scopedVariables,
   nodes,
   edges,
+  embedded = false,
   onClose,
   onAddGlobalVariable,
+  onAddGroupProperty,
   onAddAssetProperty,
   onUpdateVariable,
   onMoveVariableScope,
@@ -92,65 +105,112 @@ export function StateManagerPanel({
     entry?: ScopedStateVariable;
   } | null>(null);
 
+  const eligibleGroups: ScopeGroupOption[] = useMemo(() => {
+    const seen = new Set<string>();
+    const out: ScopeGroupOption[] = [];
+    for (const node of nodes) {
+      if (node.kind !== 'group') continue;
+      const defId = getGroupDefId(node);
+      if (seen.has(defId)) continue;
+      seen.add(defId);
+      const name =
+        node.title.trim() ||
+        resolveGroupCode(node, nodes) ||
+        (lang === 'zh' ? '未命名容器' : 'Untitled Group');
+      out.push({ id: node.id, name });
+    }
+    return out;
+  }, [lang, nodes]);
+
   const eligibleAssets = useMemo(
     () =>
       assetItems
-        .filter((a) => assetCategorySupportsProperties(a.categoryId) || a.stagePreset)
+        .filter((a) => assetCategorySupportsProperties(a.categoryId))
         .map((a) => ({ id: a.id, name: a.name, categoryId: a.categoryId })),
     [assetItems],
   );
 
   const effectiveAddScopeKey = useMemo(() => {
     if (addScopeKey === 'global') return 'global';
+    if (addScopeKey.startsWith('group:')) {
+      const gid = addScopeKey.slice('group:'.length);
+      return eligibleGroups.some((g) => g.id === gid) ? addScopeKey : 'global';
+    }
     return eligibleAssets.some((a) => a.id === addScopeKey) ? addScopeKey : 'global';
-  }, [addScopeKey, eligibleAssets]);
+  }, [addScopeKey, eligibleAssets, eligibleGroups]);
 
   const globalList = useMemo(
     () => scopedVariables.filter((v) => v.scope === 'global'),
     [scopedVariables],
   );
-  const assetList = useMemo(
-    () => scopedVariables.filter((v) => v.scope === 'asset'),
+  const groupList = useMemo(
+    () =>
+      scopedVariables
+        .filter((v) => v.scope === 'group')
+        .sort((a, b) => (a.groupName ?? '').localeCompare(b.groupName ?? '')),
     [scopedVariables],
   );
+  const assetList = useMemo(
+    () =>
+      scopedVariables
+        .filter((v) => v.scope === 'asset')
+        .sort((a, b) => (a.assetName ?? '').localeCompare(b.assetName ?? '')),
+    [scopedVariables],
+  );
+  const charactersList = useMemo(
+    () => assetList.filter((v) => v.assetCategoryId === 'characters'),
+    [assetList],
+  );
+  const objectsList = useMemo(
+    () => assetList.filter((v) => v.assetCategoryId === 'objects'),
+    [assetList],
+  );
+  const backgroundsList = useMemo(
+    () => assetList.filter((v) => v.assetCategoryId === 'backgrounds'),
+    [assetList],
+  );
+
   const dirtyCount = useMemo(
     () => scopedVariables.filter((v) => v.isDirty).length,
     [scopedVariables],
   );
 
+  // Preserve all 5 categories (Global / Group / Character / Object / Background),
+  // displaying ONLY owners that currently have properties (empty objects are never shown).
   const groupedSections = useMemo(() => {
-    const sections: {
-      id: string;
+    const allSections: {
+      id: Exclude<FilterTab, 'all'>;
       label: string;
       items: ScopedStateVariable[];
-    }[] = [];
+    }[] = [
+      { id: 'global', label: s.groupGlobal, items: globalList },
+      { id: 'group', label: s.groupGroups, items: groupList },
+      { id: 'characters', label: s.groupCharacters, items: charactersList },
+      { id: 'objects', label: s.groupObjects, items: objectsList },
+      { id: 'backgrounds', label: s.groupBackgrounds, items: backgroundsList },
+    ];
 
-    if (activeTab === 'all' || activeTab === 'global') {
-      if (globalList.length > 0) {
-        sections.push({
-          id: 'global',
-          label: s.groupGlobal,
-          items: globalList,
-        });
-      }
+    if (activeTab === 'all') {
+      return allSections.filter((sec) => sec.items.length > 0);
     }
 
-    if (activeTab === 'all' || activeTab === 'assets') {
-      const byCategory: { cat: AssetCategoryId; label: string }[] = [
-        { cat: 'characters', label: s.groupCharacters },
-        { cat: 'objects', label: s.groupObjects },
-        { cat: 'backgrounds', label: s.groupBackgrounds },
-      ];
-      for (const { cat, label } of byCategory) {
-        const items = assetList.filter((v) => v.assetCategoryId === cat);
-        if (items.length > 0) {
-          sections.push({ id: cat, label, items });
-        }
-      }
-    }
-
-    return sections;
-  }, [activeTab, assetList, globalList, s]);
+    const activeSection = allSections.find((sec) => sec.id === activeTab);
+    if (!activeSection || activeSection.items.length === 0) return [];
+    return [activeSection];
+  }, [
+    activeTab,
+    backgroundsList,
+    charactersList,
+    globalList,
+    groupList,
+    objectsList,
+    s.groupBackgrounds,
+    s.groupCharacters,
+    s.groupGlobal,
+    s.groupGroups,
+    s.groupObjects,
+    scopedVariables.length,
+  ]);
 
   const typeLabel = (t: StateVariableType) => {
     switch (t) {
@@ -162,6 +222,8 @@ export function StateManagerPanel({
         return s.typeText;
       case 'choice':
         return s.typeChoice;
+      case 'timer':
+        return s.typeTimer;
     }
   };
 
@@ -176,6 +238,15 @@ export function StateManagerPanel({
     const map: Record<string, string[]> = {
       global: globalList.map((e) => e.variable.name),
     };
+    for (const g of eligibleGroups) {
+      map[`group:${g.id}`] = [];
+    }
+    for (const e of groupList) {
+      if (!e.groupId) continue;
+      const key = `group:${e.groupId}`;
+      if (!map[key]) map[key] = [];
+      map[key].push(e.variable.name);
+    }
     for (const a of eligibleAssets) {
       map[a.id] = [];
     }
@@ -185,14 +256,17 @@ export function StateManagerPanel({
       map[e.assetId].push(e.variable.name);
     }
     return map;
-  }, [assetList, eligibleAssets, globalList]);
+  }, [assetList, eligibleAssets, eligibleGroups, globalList, groupList]);
 
   const handleTabChange = (tab: FilterTab) => {
     setActiveTab(tab);
     if (tab === 'global') {
       setAddScopeKey('global');
-    } else if (tab === 'assets' && effectiveAddScopeKey === 'global' && eligibleAssets[0]) {
-      setAddScopeKey(eligibleAssets[0].id);
+    } else if (tab === 'group' && eligibleGroups[0]) {
+      setAddScopeKey(`group:${eligibleGroups[0].id}`);
+    } else if (tab === 'characters' || tab === 'objects' || tab === 'backgrounds') {
+      const firstMatch = eligibleAssets.find((a) => a.categoryId === tab);
+      if (firstMatch) setAddScopeKey(firstMatch.id);
     }
   };
 
@@ -203,8 +277,16 @@ export function StateManagerPanel({
     const cleanVal =
       entry.variable.type === 'number'
         ? clampNumberValue(Number(nextVal), entry.variable)
-        : nextVal;
-    onUpdateVariable(entry.scope, entry.assetId, {
+        : entry.variable.type === 'timer'
+          ? coerceVariableValue(entry.variable, Number(nextVal))
+          : nextVal;
+    const ownerId =
+      entry.scope === 'group'
+        ? entry.groupId
+        : entry.scope === 'asset'
+          ? entry.assetId
+          : undefined;
+    onUpdateVariable(entry.scope, ownerId, {
       ...entry.variable,
       initialValue: cleanVal,
     });
@@ -213,22 +295,29 @@ export function StateManagerPanel({
   const renderInitialEditor = (entry: ScopedStateVariable) => {
     const { variable } = entry;
 
-    if (variable.type === 'number') {
+    if (variable.type === 'number' || variable.type === 'timer') {
       const val = Number(variable.initialValue);
       return (
-        <input
-          type="number"
-          step="any"
-          value={Number.isFinite(val) ? val : 0}
-          onChange={(e) => {
-            const parsed = Number(e.target.value);
-            if (Number.isFinite(parsed)) {
-              handleInlineInitialChange(entry, parsed);
-            }
-          }}
-          aria-label={`${variable.name} ${s.colInitial}`}
-          className="w-20 px-2 py-1 font-mono tabular-nums text-xs font-semibold text-[#14244B] bg-[#F8FAFC] border border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4E9AE3] focus:bg-white rounded-md focus:outline-none"
-        />
+        <div className="inline-flex items-center gap-1">
+          <input
+            type="number"
+            step="any"
+            value={Number.isFinite(val) ? val : 0}
+            onChange={(e) => {
+              const parsed = Number(e.target.value);
+              if (Number.isFinite(parsed)) {
+                handleInlineInitialChange(entry, parsed);
+              }
+            }}
+            aria-label={`${variable.name} ${s.colInitial}`}
+            className="w-20 px-2 py-1 font-mono tabular-nums text-xs font-semibold text-[#14244B] bg-[#F8FAFC] border border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4E9AE3] focus:bg-white rounded-md focus:outline-none"
+          />
+          {variable.type === 'timer' && (
+            <span className="text-[11px] font-medium text-[#64748B] shrink-0">
+              {formatTimerUnitShort(variable.timerUnit, lang)}
+            </span>
+          )}
+        </div>
       );
     }
 
@@ -285,9 +374,6 @@ export function StateManagerPanel({
 
   const renderPlayModeEditor = (entry: ScopedStateVariable) => {
     const { variable, playValue, isDirty } = entry;
-    if (variable.stageParameterId) {
-      return <span className="text-xs text-[#475569]">{lang === 'zh' ? '素材默认值' : 'Asset default'}</span>;
-    }
 
     const showNumberSlider =
       variable.type === 'number' &&
@@ -303,25 +389,26 @@ export function StateManagerPanel({
           isDirty ? 'bg-[#FFFBEB] ring-1 ring-[#FDE68A]' : ''
         }`}
       >
-        {/* Live Sandbox Control */}
-        {variable.type === 'number' && (() => {
+        {(variable.type === 'number' || variable.type === 'timer') && (() => {
           const num = Number(playValue);
           const safeNum = Number.isFinite(num) ? num : 0;
           const step =
             showNumberSlider && (variable.maxValue! - variable.minValue!) <= 2
               ? 0.1
               : 1;
+          const commitNum = (nextVal: number) =>
+            onUpdatePlayValue(
+              variable.id,
+              variable.type === 'number'
+                ? clampNumberValue(nextVal, variable)
+                : coerceVariableValue(variable, nextVal),
+            );
           return (
             <div className="space-y-1">
               <div className="inline-flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() =>
-                    onUpdatePlayValue(
-                      variable.id,
-                      clampNumberValue(Number((safeNum - step).toFixed(2)), variable),
-                    )
-                  }
+                  onClick={() => commitNum(Number((safeNum - step).toFixed(2)))}
                   aria-label="Decrease"
                   className="w-6 h-6 rounded-md bg-white border border-[#CBD5E1] text-[#475569] hover:text-[#14244B] hover:border-[#14244B] flex items-center justify-center transition-colors cursor-pointer shrink-0"
                 >
@@ -334,10 +421,7 @@ export function StateManagerPanel({
                   onChange={(e) => {
                     const parsed = Number(e.target.value);
                     if (Number.isFinite(parsed)) {
-                      onUpdatePlayValue(
-                        variable.id,
-                        clampNumberValue(parsed, variable),
-                      );
+                      commitNum(parsed);
                     }
                   }}
                   aria-label={`${variable.name} ${s.colPlayMode}`}
@@ -345,17 +429,17 @@ export function StateManagerPanel({
                 />
                 <button
                   type="button"
-                  onClick={() =>
-                    onUpdatePlayValue(
-                      variable.id,
-                      clampNumberValue(Number((safeNum + step).toFixed(2)), variable),
-                    )
-                  }
+                  onClick={() => commitNum(Number((safeNum + step).toFixed(2)))}
                   aria-label="Increase"
                   className="w-6 h-6 rounded-md bg-white border border-[#CBD5E1] text-[#475569] hover:text-[#14244B] hover:border-[#14244B] flex items-center justify-center transition-colors cursor-pointer shrink-0"
                 >
                   <Plus className="w-3 h-3" aria-hidden="true" />
                 </button>
+                {variable.type === 'timer' && (
+                  <span className="text-[11px] font-medium text-[#64748B] shrink-0">
+                    {formatTimerUnitShort(variable.timerUnit, lang)}
+                  </span>
+                )}
               </div>
               {showNumberSlider && (
                 <input
@@ -425,7 +509,6 @@ export function StateManagerPanel({
           />
         )}
 
-        {/* Commit / Reset actions when Play Mode diverges from Initial */}
         {isDirty && (
           <div className="flex items-center gap-1.5 pt-0.5 flex-wrap">
             <button
@@ -455,13 +538,17 @@ export function StateManagerPanel({
     <>
       {/* Floating panel anchored strictly over Design Board (keeps right Play window 100% visible!) */}
       <div
-        role="dialog"
-        aria-label={s.title}
+        role={embedded ? undefined : 'dialog'}
+        aria-label={embedded ? undefined : s.title}
         onPointerDown={(e) => e.stopPropagation()}
-        className="absolute top-3 left-3 right-3 bottom-16 z-40 bg-white/98 backdrop-blur-xs rounded-2xl border border-[#CBD5E1] shadow-[0_20px_50px_rgba(20,36,75,0.18)] flex flex-col overflow-hidden pointer-events-auto"
+        className={
+          embedded
+            ? 'flex-1 min-h-0 flex flex-col overflow-hidden'
+            : 'absolute top-16 left-3 right-3 bottom-14 z-40 bg-white/98 backdrop-blur-xs rounded-2xl border border-[#CBD5E1] shadow-[0_20px_50px_rgba(20,36,75,0.18)] flex flex-col overflow-hidden pointer-events-auto'
+        }
       >
         {/* Header Bar */}
-        <div className="px-4 py-3 border-b border-[#E2E8F0] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 py-2.5 border-b border-[#E2E8F0] flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0 flex items-center gap-2">
             <h2 className="font-display text-sm font-bold text-[#14244B] whitespace-nowrap">
               {s.title}
@@ -489,6 +576,7 @@ export function StateManagerPanel({
                 <ScopeCombobox
                   lang={lang}
                   value={effectiveAddScopeKey}
+                  groupOptions={eligibleGroups}
                   assetOptions={eligibleAssets}
                   variant="compact"
                   align="right"
@@ -511,33 +599,38 @@ export function StateManagerPanel({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={onClose}
-              title={s.close}
-              aria-label={s.close}
-              className="w-8 h-8 rounded-lg text-[#64748B] hover:text-[#14244B] hover:bg-[#F1F5F9] flex items-center justify-center transition-colors cursor-pointer shrink-0"
-            >
-              <X className="w-4 h-4" aria-hidden="true" />
-            </button>
+            {!embedded && (
+              <button
+                type="button"
+                onClick={onClose}
+                title={s.close}
+                aria-label={s.close}
+                className="w-8 h-8 rounded-lg text-[#64748B] hover:text-[#14244B] hover:bg-[#F1F5F9] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Filter Tabs Row */}
-        <div className="px-4 py-2 bg-[#F8FAFC] border-b border-[#E2E8F0] flex items-center justify-between gap-3 shrink-0">
+        {/* Filter Tabs Row (All + 5 preserved categories: Global / Group / Character / Object / Background) */}
+        <div className="px-4 py-2 bg-[#F8FAFC] border-b border-[#E2E8F0] flex items-center justify-between gap-3 shrink-0 overflow-x-auto">
           <div className="inline-flex items-center gap-1 p-0.5 bg-[#E2E8F0]/65 rounded-lg">
             {(
               [
                 { id: 'all' as const, label: s.tabAll, count: scopedVariables.length },
                 { id: 'global' as const, label: s.tabGlobal, count: globalList.length },
-                { id: 'assets' as const, label: s.tabAssets, count: assetList.length },
+                { id: 'group' as const, label: s.tabGroup, count: groupList.length },
+                { id: 'characters' as const, label: s.tabCharacters, count: charactersList.length },
+                { id: 'objects' as const, label: s.tabObjects, count: objectsList.length },
+                { id: 'backgrounds' as const, label: s.tabBackgrounds, count: backgroundsList.length },
               ] as const
             ).map((tab) => (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => handleTabChange(tab.id)}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === tab.id
                     ? 'bg-white text-[#14244B] shadow-xs'
                     : 'text-[#64748B] hover:text-[#14244B]'
@@ -559,9 +652,11 @@ export function StateManagerPanel({
               <div className="font-display text-sm font-bold text-[#14244B]">
                 {activeTab === 'global'
                   ? s.emptyGlobal
-                  : activeTab === 'assets'
-                    ? s.emptyAssets
-                    : s.emptyAll}
+                  : activeTab === 'group'
+                    ? s.emptyGroup
+                    : activeTab === 'all'
+                      ? s.emptyAll
+                      : s.emptyAssets}
               </div>
               <button
                 type="button"
@@ -603,15 +698,23 @@ export function StateManagerPanel({
                       setModalState({
                         mode: 'edit',
                         initialScopeKey:
-                          entry.scope === 'asset' && entry.assetId
-                            ? entry.assetId
-                            : 'global',
+                          entry.scope === 'group' && entry.groupId
+                            ? `group:${entry.groupId}`
+                            : entry.scope === 'asset' && entry.assetId
+                              ? entry.assetId
+                              : 'global',
                         entry,
                       })
                     }
-                    onDelete={(entry) =>
-                      onDeleteVariable(entry.scope, entry.assetId, entry.variable.id)
-                    }
+                    onDelete={(entry) => {
+                      const ownerId =
+                        entry.scope === 'group'
+                          ? entry.groupId
+                          : entry.scope === 'asset'
+                            ? entry.assetId
+                            : undefined;
+                      onDeleteVariable(entry.scope, ownerId, entry.variable.id);
+                    }}
                     onJumpToAssetProperty={onJumpToAssetProperty}
                     onLocateBoardReference={onLocateBoardReference}
                   />
@@ -629,13 +732,18 @@ export function StateManagerPanel({
           scopeLabel={
             modalState.initialScopeKey === 'global'
               ? s.scopeGlobal
-              : (eligibleAssets.find((a) => a.id === modalState.initialScopeKey)?.name ??
-                s.scopeGlobal)
+              : modalState.initialScopeKey.startsWith('group:')
+                ? (eligibleGroups.find(
+                    (g) => g.id === modalState.initialScopeKey.slice('group:'.length),
+                  )?.name ?? s.scopeGlobal)
+                : (eligibleAssets.find((a) => a.id === modalState.initialScopeKey)?.name ??
+                  s.scopeGlobal)
           }
           initialVariable={modalState.mode === 'edit' ? modalState.entry?.variable : null}
           existingNames={existingNamesByScope[modalState.initialScopeKey] ?? []}
-          allowScopeSelect={!modalState.entry?.variable.stageParameterId}
+          allowScopeSelect
           initialScopeKey={modalState.initialScopeKey}
+          groupOptions={eligibleGroups}
           assetOptions={eligibleAssets}
           existingNamesByScope={existingNamesByScope}
           onClose={() => setModalState(null)}
@@ -643,23 +751,45 @@ export function StateManagerPanel({
             if (modalState.mode === 'add') {
               if (targetScope.scope === 'global') {
                 onAddGlobalVariable(variable);
+              } else if (targetScope.scope === 'group') {
+                onAddGroupProperty(targetScope.groupId, variable);
               } else {
                 onAddAssetProperty(targetScope.assetId, variable);
               }
             } else if (modalState.entry) {
               const prev = modalState.entry;
+              const prevOwnerId =
+                prev.scope === 'group'
+                  ? prev.groupId
+                  : prev.scope === 'asset'
+                    ? prev.assetId
+                    : undefined;
               const prevKey =
-                prev.scope === 'asset' && prev.assetId ? prev.assetId : 'global';
+                prev.scope === 'group' && prev.groupId
+                  ? `group:${prev.groupId}`
+                  : prev.scope === 'asset' && prev.assetId
+                    ? prev.assetId
+                    : 'global';
+              const nextOwnerId =
+                targetScope.scope === 'group'
+                  ? targetScope.groupId
+                  : targetScope.scope === 'asset'
+                    ? targetScope.assetId
+                    : undefined;
               const nextKey =
-                targetScope.scope === 'asset' ? targetScope.assetId : 'global';
-              if (prevKey === nextKey || prev.variable.stageParameterId) {
-                onUpdateVariable(prev.scope, prev.assetId, variable);
+                targetScope.scope === 'group'
+                  ? `group:${targetScope.groupId}`
+                  : targetScope.scope === 'asset'
+                    ? targetScope.assetId
+                    : 'global';
+              if (prevKey === nextKey) {
+                onUpdateVariable(prev.scope, prevOwnerId, variable);
               } else {
                 onMoveVariableScope(
                   prev.scope,
-                  prev.assetId,
+                  prevOwnerId,
                   targetScope.scope,
-                  targetScope.scope === 'asset' ? targetScope.assetId : undefined,
+                  nextOwnerId,
                   variable,
                 );
               }
@@ -708,7 +838,7 @@ function SectionGroupRows({
       <tr className="bg-[#F8FAFC]/90">
         <td
           colSpan={4}
-          className="py-1.5 px-4 text-[11px] font-normal text-[#64748B] border-b border-[#E2E8F0]"
+          className="py-1.5 px-4 text-[11px] font-semibold text-[#64748B] border-b border-[#E2E8F0]"
         >
           {section.label}
           <span className="ml-1.5 font-mono font-normal text-[#94A3B8] tabular-nums">
@@ -720,6 +850,7 @@ function SectionGroupRows({
       {section.items.map((entry) => {
         const { variable } = entry;
         const rangeHint = formatNumberRangeHint(variable);
+        const timerSummary = formatTimerSummary(variable, lang);
         const refs = findVariableReferences(entry, nodes, edges);
         const firstNodeId = refs.nodeIds[0];
         const firstEdgeId = refs.edgeIds[0];
@@ -727,6 +858,11 @@ function SectionGroupRows({
         return (
           <tr
             key={variable.id}
+            data-guidance-anchor={
+              entry.scope === 'global' && /^(score|分数)$/i.test(variable.name.trim())
+                ? 'score-property-row'
+                : undefined
+            }
             className="align-top hover:bg-[#F8FAFC]/60 transition-colors"
           >
             {/* Column 1: Variable Name + Owner / Card Locator */}
@@ -747,6 +883,20 @@ function SectionGroupRows({
                 <div className="flex items-center flex-wrap gap-x-2 gap-y-1 pt-0.5 text-[11px]">
                   {entry.scope === 'global' ? (
                     <span className="text-[#64748B]">{s.scopeGlobal}</span>
+                  ) : entry.scope === 'group' ? (
+                    entry.groupId && (
+                      <button
+                        type="button"
+                        onClick={() => onLocateBoardReference({ nodeId: entry.groupId })}
+                        title={s.jumpToGroup}
+                        className="inline-flex items-center gap-0.5 font-semibold text-[#0369A1] hover:text-[#14244B] hover:underline transition-colors cursor-pointer"
+                      >
+                        <span>
+                          {s.groupGroups} · {entry.groupName}
+                        </span>
+                        <ArrowUpRight className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      </button>
+                    )
                   ) : (
                     entry.assetId && (
                       <button
@@ -813,6 +963,11 @@ function SectionGroupRows({
                 {rangeHint && (
                   <div className="font-mono text-[11px] tabular-nums text-[#64748B]">
                     {rangeHint}
+                  </div>
+                )}
+                {timerSummary && (
+                  <div className="font-mono text-[11px] tabular-nums text-[#64748B]">
+                    {timerSummary}
                   </div>
                 )}
                 {variable.type === 'choice' && variable.options && (

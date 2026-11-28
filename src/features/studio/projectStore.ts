@@ -1,4 +1,5 @@
-import type { AssetItem, AssetSubFolder } from './asset-library/assetLibraryModel';
+import type { AssetItem, AssetSubFolder, MediaAssetEntry } from './asset-library/assetLibraryModel';
+import type { VisualEffectType } from './asset-library/effects/visualEffectsModel';
 import type { BoardComboFrame, BoardEdge, BoardNode } from './design-board/studioModel';
 import type { Scene } from './playtest/stageProject';
 import type { StateVariable } from './properties/stateModel';
@@ -15,6 +16,9 @@ export interface ProjectData {
   folders: AssetSubFolder[];
   variables: StateVariable[];
   scenes?: Scene[];
+  mediaAssets?: MediaAssetEntry[];
+  unlockedVisualEffects?: VisualEffectType[];
+  gameFeeling?: string;
 }
 
 export function emptyProject(name: string): ProjectData {
@@ -61,6 +65,20 @@ export async function listProjects(): Promise<ProjectData[]> {
   }
 }
 
+export async function deleteProject(id: string) {
+  const db = await openDB();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction('projects', 'readwrite');
+      transaction.objectStore('projects').delete(id);
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
 function isScene(value: unknown): value is Scene {
   if (!value || typeof value !== 'object') return false;
   const scene = value as Scene;
@@ -91,7 +109,15 @@ function isScene(value: unknown): value is Scene {
 }
 
 export function parseProject(text: string): ProjectData {
-  const project = JSON.parse(text) as Partial<ProjectData> | null;
+  const raw = JSON.parse(text) as (Partial<ProjectData> & {
+    assetItems?: AssetItem[]; assetFolders?: AssetSubFolder[]; globalVariables?: StateVariable[];
+  }) | null;
+  if (!raw) throw new Error('Invalid project file');
+  const { assetItems, assetFolders, globalVariables, ...canonical } = raw;
+  const project = raw.version === undefined && Array.isArray(assetItems) ? {
+    ...canonical, version: 1 as const, assets: assetItems, folders: assetFolders ?? [],
+    comboFrames: canonical.comboFrames ?? [], variables: globalVariables ?? [],
+  } : canonical;
   if (!project || project.version !== 1 || typeof project.name !== 'string'
     || !Array.isArray(project.nodes) || !Array.isArray(project.edges) || !Array.isArray(project.comboFrames)
     || !Array.isArray(project.assets) || !Array.isArray(project.folders) || !Array.isArray(project.variables)) {
@@ -99,7 +125,7 @@ export function parseProject(text: string): ProjectData {
   }
   for (const node of project.nodes) {
     if (!node || typeof node.id !== 'string'
-      || !['action', 'challenge', 'outcome', 'narration', 'dialogue', 'group', 'draft'].includes(node.kind)
+      || !['action', 'challenge', 'outcome', 'narration', 'dialogue', 'group', 'flow-control', 'draft'].includes(node.kind)
       || !node.fields || !Array.isArray(node.manualFields) || typeof node.note !== 'string'
       || typeof node.title !== 'string' || !Number.isFinite(node.x) || !Number.isFinite(node.y)) {
       throw new Error('Invalid card');

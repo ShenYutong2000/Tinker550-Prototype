@@ -1,6 +1,29 @@
 import { drawSpriteWithEffects, isHiddenByEffect, type RunningVisual, type VisualEffectItem } from '../asset-library/effects/visualEffectsModel';
 import type { ChallengeVisual, SceneTheme } from '../design-board/studioModel';
 
+export function drawStageFireball(ctx: CanvasRenderingContext2D, x: number, y: number, vx: number, vy: number) {
+  const speed = Math.hypot(vx, vy) || 1;
+  const tailX = x - vx / speed * 20;
+  const tailY = y - vy / speed * 20;
+  ctx.save();
+  const tail = ctx.createLinearGradient(x, y, tailX, tailY);
+  tail.addColorStop(0, 'rgba(249, 115, 22, .92)');
+  tail.addColorStop(1, 'rgba(239, 68, 68, 0)');
+  ctx.strokeStyle = tail;
+  ctx.lineWidth = 5.5;
+  ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(tailX, tailY); ctx.stroke();
+  const glow = ctx.createRadialGradient(x, y, 1.5, x, y, 11);
+  glow.addColorStop(0, '#FEF9C3');
+  glow.addColorStop(.45, '#F97316');
+  glow.addColorStop(1, 'rgba(220, 38, 38, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(x, y, 11, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#FEF08A';
+  ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
 export function drawChallengeEntity(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -13,7 +36,8 @@ export function drawChallengeEntity(
   baked: { canvas: HTMLCanvasElement; padRatio: number } | null = null,
   effects?: VisualEffectItem[],
   dimensions?: { width: number; height: number; rotation: number },
-  sceneVisual?: { run: RunningVisual; time: number },
+  sceneVisual?: boolean | { run: RunningVisual; time: number },
+  rotationTime = time,
 ) {
   ctx.save();
   if (spriteImg) {
@@ -28,7 +52,7 @@ export function drawChallengeEntity(
       dimensions?.height ?? size,
       effects,
       time,
-      (dimensions?.rotation ?? 0) + rotateDir * time * 5.0,
+      (dimensions?.rotation ?? 0) + rotateDir * rotationTime * 5.0,
       1,
       sceneVisual,
     );
@@ -39,7 +63,7 @@ export function drawChallengeEntity(
   if (isHiddenByEffect(effects)) { ctx.restore(); return; }
   if (dimensions || rotateDir !== 0) {
     ctx.translate(x, y);
-    ctx.rotate((dimensions?.rotation ?? 0) + rotateDir * time * (visual === 'rock' ? 3.2 : 5));
+    ctx.rotate((dimensions?.rotation ?? 0) + rotateDir * rotationTime * (visual === 'rock' ? 3.2 : 5));
     if (dimensions) ctx.scale(dimensions.width / 30, dimensions.height / 30);
     x = 0;
     y = 0;

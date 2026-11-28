@@ -174,7 +174,17 @@ export function rotatePlacement(item: Placement, from: Point, to: Point) {
 }
 
 export function exposedParameters(nodes: BoardNode[], placement: Placement) {
-  return nodes.find(node => node.id === placement.nodeId)?.fields.relatedParameters?.filter(parameter => parameter.exposeOnStage) ?? [];
+  const fields = nodes.find(node => node.id === placement.nodeId)?.fields;
+  return getStageParameters(fields).filter(parameter => parameter.exposeOnStage);
+}
+
+export function getStageParameters(fields?: BoardNode["fields"]) {
+  const parameters = [
+    ...fields?.relatedParameters ?? [],
+    ...(fields?.relatedBehaviors?.flatMap(behavior => behavior.parameters ?? []) ?? fields?.relatedBehavior?.parameters ?? []),
+    ...fields?.actionBehavior?.parameters ?? [],
+  ];
+  return [...new Map(parameters.map(parameter => [parameter.id, parameter])).values()];
 }
 
 export type StageParameterSource = 'instance' | 'asset' | 'rule';
@@ -229,7 +239,7 @@ export function createStageAssetVariant(source: AssetItem, placement: Placement,
   const states = source.states.map(state => ({ ...state, id: makeId() }));
   const activeIndex = source.states.findIndex(state => state.id === source.activeStateId);
   return {
-    ...source, id: makeId(), name, properties, states, activeStateId: states[Math.max(0, activeIndex)].id,
+    ...source, id: makeId(), name, properties, states, activeStateId: states[Math.max(0, activeIndex)]?.id ?? source.activeStateId,
     stagePreset: {
       challengeNodeId: node.id,
       ruleAssetIds: [...new Set([source.id, ...(source.stagePreset?.ruleAssetIds ?? [])])],
@@ -336,7 +346,9 @@ export function projectBoardScenes(scenes: Scene[], nodes: BoardNode[], assets: 
         const behavior = cardPreviewBehavior(node);
         const instances = !behavior.isSceneOnly && visuals.length ? visuals : [undefined];
         for (const [slot, asset] of instances.entries()) {
-          const x = 175 + challengeIndex * 68;
+          const entry = node.guidedChallenge && behavior.direction === 'down'
+            ? scene.placements.find(item => item.id === scene.entrySpawnId) : undefined;
+          const x = entry ? entry.x + 6 : 175 + challengeIndex * 68;
           if (!behavior.isSceneOnly) challengeIndex += 1;
           add(node, 'challenge', 'challenge:' + slot, asset?.name ?? (node.title.trim() || node.note.trim()), {
             x, y: behavior.direction === 'down' ? 50 : scene.height - (behavior.pattern === 'collectible' ? 70 : 45), width: 30, height: 30,
@@ -354,10 +366,12 @@ export function projectBoardScenes(scenes: Scene[], nodes: BoardNode[], assets: 
         }
       }
     }
-    const hero = cards.filter(node => node.kind === 'action').flatMap(boundAssets).find(asset => asset.categoryId === 'characters')
+    const hero = cards.filter(node => node.kind === 'action' && node.fields.showCharacterAsset !== false &&
+      (!node.fields.actionCategory || node.fields.actionCategory === 'character-behavior')).flatMap(boundAssets).find(asset => asset.categoryId === 'characters')
       ?? cards.filter(node => node.kind === 'challenge' && node.promptInput?.actorAssetId !== node.promptInput?.obstacleAssetId)
         .map(node => assetById.get(node.promptInput?.actorAssetId ?? '')).find(asset => asset?.categoryId === 'characters')
-      ?? cards.filter(node => node.kind !== 'dialogue' && node.kind !== 'challenge').flatMap(boundAssets).find(asset => asset.categoryId === 'characters');
+      ?? cards.filter(node => node.kind !== 'dialogue' && node.kind !== 'challenge' && node.kind !== 'action' && node.kind !== 'outcome')
+        .flatMap(boundAssets).find(asset => asset.categoryId === 'characters');
     const placements = scene.placements.map(item => {
       if (item.kind !== 'spawn' || item.assetId || !hero) return item;
       const defaultSize = item.width === 30 && item.height === 30 ? { width: 42, height: 42 } : {};

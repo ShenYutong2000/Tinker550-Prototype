@@ -1,17 +1,26 @@
 import type { AssetCategoryId, AssetItem } from '../asset-library/assetLibraryModel';
 import type { Language } from '../../../shared/i18n';
-import type { BoardEdge, BoardNode, OutcomePropertyRule } from '../design-board/studioModel';
+import {
+  getGroupDefId,
+  resolveGroupCode,
+  type BoardEdge,
+  type BoardNode,
+  type OutcomePropertyRule,
+} from '../design-board/studioModel';
 
-export type StateVariableType = 'number' | 'boolean' | 'text' | 'choice';
+export type StateVariableType = 'number' | 'boolean' | 'text' | 'choice' | 'timer';
+
+export type TimerUnit = 'seconds' | 'minutes' | 'hours';
+export type TimerDirection = 'down' | 'up';
 
 export type StateVariableValue = number | boolean | string;
 
 export interface StateVariable {
+  stageParameterId?: string;
   id: string;
   name: string;
   type: StateVariableType;
   initialValue: StateVariableValue;
-  stageParameterId?: string;
   // Number-only optional range constraints (enabled only when checkbox is ticked)
   hasMin?: boolean;
   minValue?: number;
@@ -20,15 +29,25 @@ export interface StateVariable {
   // Choice-only options list & optional explicit ordering (enables Previous / Next)
   options?: string[];
   ordered?: boolean;
+  // Timer-only settings
+  timerUnit?: TimerUnit;
+  timerDirection?: TimerDirection;
+  hasTimerEnding?: boolean;
+  timerEndingValue?: number;
   description?: string;
 }
 
+export type PropertyScopeKind = 'global' | 'group' | 'asset';
+
 export interface ScopedStateVariable {
   variable: StateVariable;
-  scope: 'global' | 'asset';
+  scope: PropertyScopeKind;
   assetId?: string;
   assetName?: string;
   assetCategoryId?: AssetCategoryId;
+  groupId?: string;
+  groupDefId?: string;
+  groupName?: string;
   fullKey: string;
   playValue: StateVariableValue;
   isDirty: boolean;
@@ -63,6 +82,24 @@ export function clampNumberValue(
   return next;
 }
 
+export function clampTimerValue(
+  raw: number,
+  variable: Pick<StateVariable, 'initialValue' | 'timerDirection' | 'hasTimerEnding' | 'timerEndingValue'>,
+): number {
+  const fallback = Number(variable.initialValue);
+  let next = Number.isFinite(raw) ? raw : Number.isFinite(fallback) ? fallback : 0;
+  next = Math.round(next * 100) / 100;
+  if (variable.hasTimerEnding && typeof variable.timerEndingValue === 'number' && Number.isFinite(variable.timerEndingValue)) {
+    const dir = variable.timerDirection ?? 'down';
+    if (dir === 'down' && next < variable.timerEndingValue) {
+      next = variable.timerEndingValue;
+    } else if (dir === 'up' && next > variable.timerEndingValue) {
+      next = variable.timerEndingValue;
+    }
+  }
+  return next;
+}
+
 export function coerceVariableValue(
   variable: StateVariable,
   raw: StateVariableValue,
@@ -70,6 +107,12 @@ export function coerceVariableValue(
   if (variable.type === 'number') {
     const num = typeof raw === 'number' ? raw : Number(raw);
     return clampNumberValue(Number.isFinite(num) ? num : 0, variable);
+  }
+  if (variable.type === 'timer') {
+    const num = typeof raw === 'number' ? raw : Number(raw);
+    const fallback = Number(variable.initialValue);
+    const finite = Number.isFinite(num) ? num : Number.isFinite(fallback) ? fallback : 0;
+    return Math.round(finite * 100) / 100;
   }
   if (variable.type === 'boolean') {
     if (typeof raw === 'boolean') return raw;
@@ -95,7 +138,7 @@ export function areVariableValuesEqual(
   a: StateVariableValue,
   b: StateVariableValue,
 ): boolean {
-  if (type === 'number') {
+  if (type === 'number' || type === 'timer') {
     return Number(a) === Number(b);
   }
   if (type === 'boolean') {
@@ -108,12 +151,14 @@ export function collectAllScopedVariables(
   globalVariables: StateVariable[],
   assetItems: AssetItem[],
   playValues: Record<string, StateVariableValue>,
+  nodes: BoardNode[] = [],
+  lang: Language = 'en',
 ): ScopedStateVariable[] {
   const result: ScopedStateVariable[] = [];
 
   for (const variable of globalVariables) {
     const rawPlay =
-      variable.id in playValues ? playValues[variable.id] : variable.initialValue;
+      !variable.stageParameterId && variable.id in playValues ? playValues[variable.id] : variable.initialValue;
     const playValue = coerceVariableValue(variable, rawPlay);
     result.push({
       variable,
@@ -124,12 +169,41 @@ export function collectAllScopedVariables(
     });
   }
 
+  const seenGroupDefs = new Set<string>();
+  for (const node of nodes) {
+    if (node.kind !== 'group') continue;
+    const defId = getGroupDefId(node);
+    if (seenGroupDefs.has(defId)) continue;
+    seenGroupDefs.add(defId);
+    const props = node.properties ?? [];
+    if (props.length === 0) continue;
+    const groupName =
+      node.title.trim() ||
+      resolveGroupCode(node, nodes) ||
+      (lang === 'zh' ? '未命名容器' : 'Untitled Group');
+    for (const variable of props) {
+      const rawPlay =
+        variable.id in playValues ? playValues[variable.id] : variable.initialValue;
+      const playValue = coerceVariableValue(variable, rawPlay);
+      result.push({
+        variable,
+        scope: 'group',
+        groupId: node.id,
+        groupDefId: defId,
+        groupName,
+        fullKey: `${groupName}.${variable.name}`,
+        playValue,
+        isDirty: !areVariableValuesEqual(variable.type, playValue, variable.initialValue),
+      });
+    }
+  }
+
   for (const asset of assetItems) {
     if (!assetCategorySupportsProperties(asset.categoryId) && !asset.stagePreset) continue;
     const props = asset.properties ?? [];
     for (const variable of props) {
-      const rawPlay =
-        !variable.stageParameterId && variable.id in playValues ? playValues[variable.id] : variable.initialValue;
+      const rawPlay = !variable.stageParameterId && variable.id in playValues
+        ? playValues[variable.id] : variable.initialValue;
       const playValue = coerceVariableValue(variable, rawPlay);
       result.push({
         variable,
@@ -147,6 +221,35 @@ export function collectAllScopedVariables(
   return result;
 }
 
+export function formatTimerUnitShort(
+  unit: TimerUnit | undefined,
+  lang: Language,
+): string {
+  const u = unit ?? 'seconds';
+  if (lang === 'zh') {
+    if (u === 'hours') return '小时';
+    if (u === 'minutes') return '分钟';
+    return '秒';
+  }
+  if (u === 'hours') return 'h';
+  if (u === 'minutes') return 'min';
+  return 's';
+}
+
+export function formatTimerSummary(
+  variable: StateVariable,
+  lang: Language,
+): string | null {
+  if (variable.type !== 'timer') return null;
+  const dir = variable.timerDirection ?? 'down';
+  const dirArrow = dir === 'down' ? '↓' : '↑';
+  const unit = formatTimerUnitShort(variable.timerUnit, lang);
+  if (variable.hasTimerEnding && typeof variable.timerEndingValue === 'number') {
+    return `${dirArrow} ${unit} → ${variable.timerEndingValue}`;
+  }
+  return `${dirArrow} ${unit}`;
+}
+
 export function formatVariableValue(
   variable: StateVariable,
   value: StateVariableValue,
@@ -160,8 +263,56 @@ export function formatVariableValue(
     const num = Number(value);
     return Number.isFinite(num) ? String(num) : '0';
   }
+  if (variable.type === 'timer') {
+    const num = Number(value);
+    const valStr = Number.isFinite(num) ? String(num) : '0';
+    return `${valStr} ${formatTimerUnitShort(variable.timerUnit, lang)}`;
+  }
   const str = String(value ?? '');
   return str || (lang === 'zh' ? '（空）' : '(empty)');
+}
+
+export function getVariableNumericBounds(variable: StateVariable): {
+  min: number | null;
+  max: number | null;
+} {
+  if (variable.type === 'number') {
+    const min =
+      variable.hasMin &&
+      typeof variable.minValue === 'number' &&
+      Number.isFinite(variable.minValue)
+        ? variable.minValue
+        : null;
+    const max =
+      variable.hasMax &&
+      typeof variable.maxValue === 'number' &&
+      Number.isFinite(variable.maxValue)
+        ? variable.maxValue
+        : null;
+    return { min, max };
+  }
+  if (variable.type === 'timer') {
+    const start = Number(variable.initialValue);
+    const hasStart = Number.isFinite(start);
+    const hasEnd =
+      Boolean(variable.hasTimerEnding) &&
+      typeof variable.timerEndingValue === 'number' &&
+      Number.isFinite(variable.timerEndingValue);
+    if (hasStart && hasEnd) {
+      return {
+        min: Math.min(start, variable.timerEndingValue!),
+        max: Math.max(start, variable.timerEndingValue!),
+      };
+    }
+    if (hasStart) {
+      if ((variable.timerDirection ?? 'down') === 'down') {
+        return { min: null, max: start };
+      }
+      return { min: start, max: null };
+    }
+    return { min: null, max: null };
+  }
+  return { min: null, max: null };
 }
 
 export function formatNumberRangeHint(variable: StateVariable): string | null {
@@ -181,6 +332,21 @@ export function defaultConditionForVariable(
   if (entry.variable.type === 'number') {
     const base = Number(entry.variable.initialValue);
     const target = Number.isFinite(base) ? base : 1;
+    return `${key} >= ${target}`;
+  }
+  if (entry.variable.type === 'timer') {
+    const dir = entry.variable.timerDirection ?? 'down';
+    if (dir === 'down') {
+      const end =
+        entry.variable.hasTimerEnding && typeof entry.variable.timerEndingValue === 'number'
+          ? entry.variable.timerEndingValue
+          : 0;
+      return `${key} <= ${end}`;
+    }
+    const target =
+      entry.variable.hasTimerEnding && typeof entry.variable.timerEndingValue === 'number'
+        ? entry.variable.timerEndingValue
+        : (Number(entry.variable.initialValue) || 0) + 10;
     return `${key} >= ${target}`;
   }
   if (entry.variable.type === 'boolean') {
@@ -377,7 +543,7 @@ export function evaluateNumberFormula(
 
   const symbols: NumericFormulaSymbol[] = [...numericParameters];
   for (const entry of scopedVariables) {
-    if (entry.variable.type !== 'number') continue;
+    if (entry.variable.type !== 'number' && entry.variable.type !== 'timer') continue;
     const val = Number(entry.playValue);
     symbols.push({ key: entry.fullKey, value: val, source: 'state' });
     if (entry.variable.name !== entry.fullKey) {
@@ -541,7 +707,7 @@ function evaluateAtomicCondition(
     scopedVariables.find((v) => v.variable.name.toLowerCase() === low);
   if (matched) {
     if (matched.variable.type === 'boolean') return Boolean(matched.playValue);
-    if (matched.variable.type === 'number') return Number(matched.playValue) > 0;
+    if (matched.variable.type === 'number' || matched.variable.type === 'timer') return Number(matched.playValue) > 0;
     return String(matched.playValue).trim().length > 0;
   }
 
@@ -680,7 +846,7 @@ export function applyOutcomePropertyRule(
 ): StateVariableValue {
   const { variable, playValue } = target;
 
-  if (variable.type === 'number') {
+  if (variable.type === 'number' || variable.type === 'timer') {
     if (rule.op === 'reset') {
       return coerceVariableValue(variable, variable.initialValue);
     }
@@ -692,10 +858,23 @@ export function applyOutcomePropertyRule(
       const b = Number.isFinite(rule.randomMax) ? Number(rule.randomMax) : 10;
       const lo = Math.min(a, b);
       const hi = Math.max(a, b);
-      const isInt = Number.isInteger(lo) && Number.isInteger(hi);
-      const raw = isInt
-        ? Math.floor(Math.random() * (hi - lo + 1)) + lo
-        : Math.round((lo + Math.random() * (hi - lo)) * 100) / 100;
+      const unit =
+        rule.randomStepUnit ??
+        (Number.isInteger(lo) && Number.isInteger(hi) ? 'integer' : '2dp');
+      let raw: number;
+      if (unit === 'integer') {
+        const loInt = Math.ceil(lo);
+        const hiInt = Math.floor(hi);
+        if (hiInt >= loInt) {
+          raw = Math.floor(Math.random() * (hiInt - loInt + 1)) + loInt;
+        } else {
+          raw = Math.round(lo + Math.random() * (hi - lo));
+        }
+      } else if (unit === '1dp') {
+        raw = Math.round((lo + Math.random() * (hi - lo)) * 10) / 10;
+      } else {
+        raw = Math.round((lo + Math.random() * (hi - lo)) * 100) / 100;
+      }
       return coerceVariableValue(variable, raw);
     }
     if (rule.op === 'formula') {

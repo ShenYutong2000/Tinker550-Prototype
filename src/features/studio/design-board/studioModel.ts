@@ -1,6 +1,11 @@
-import type { VisualEffectItem } from '../asset-library/effects/visualEffectsModel';
 import type { EdgeConditionGroup } from './arrowConditionModel';
 import type { Language } from '../../../shared/i18n';
+import type { StateVariable } from '../properties/stateModel';
+import {
+  createDefaultVisualEffect,
+  type VisualEffectItem,
+  type VisualEffectType,
+} from '../asset-library/effects/visualEffectsModel';
 
 export type NodeKind =
   | 'narration'
@@ -9,9 +14,25 @@ export type NodeKind =
   | 'action'
   | 'outcome'
   | 'group'
+  | 'flow-control'
   | 'draft';
 
-export type CardFamily = 'narrative' | 'gameplay' | 'group' | 'draft';
+export type CardFamily = 'narrative' | 'gameplay' | 'group' | 'control' | 'draft';
+
+export type FlowControlMode = 'restart-group' | 'end-group' | 'end-game';
+export type FlowRestartResetScope = 'group-entry' | 'game-initial';
+
+export interface FlowControlConfig {
+  mode: FlowControlMode;
+  /** Used when mode === 'restart-group': how shared/global properties modified in this Group reset */
+  restartResetScope?: FlowRestartResetScope;
+  /** Used when mode === 'end-group': StateVariable IDs whose runtime values carry forward to downstream chains */
+  passedVariableIds?: string[];
+  /** Used when mode === 'end-group': parameter keys whose runtime overrides carry forward */
+  passedParameterKeys?: string[];
+  /** Optional ending banner text when mode === 'end-game' */
+  endGameMessage?: string;
+}
 
 export type SubtitlePosition = 'bottom' | 'top';
 export type SceneTheme = 'neutral' | 'meadow' | 'night' | 'space' | 'ocean' | 'cavern';
@@ -32,30 +53,118 @@ export interface PlaybackSettings {
   durationSec?: number;
 }
 
-/** Dynamic parameter item for Challenge / Action / Outcome cards */
+/** Optional player choices displayed on Narration / Dialogue cards (up to 5: 1-A .. 1-E) */
+export interface NarrativeChoiceItem {
+  id: string;
+  /** Unique auto-assigned code across the board, e.g. '1-A', '1-B', '2-A' */
+  code: string;
+  /** Student-authored choice label shown in-game */
+  text: string;
+}
+
+export interface NarrativeChoicesConfig {
+  enabled: boolean;
+  /** Sequential group number assigned to this choice-enabled card (1, 2, 3...) */
+  choiceGroupNum?: number;
+  items: NarrativeChoiceItem[];
+}
+
+export const MAX_NARRATIVE_CHOICES = 5;
+export const NARRATIVE_CHOICE_LETTERS = ['A', 'B', 'C', 'D', 'E'] as const;
+
+export function formatNarrativeChoiceCode(groupNum: number, index: number): string {
+  const letter = NARRATIVE_CHOICE_LETTERS[index] ?? String(index + 1);
+  return `${groupNum}-${letter}`;
+}
+
+export function extractChoiceLetter(code: string, fallbackIndex: number): string {
+  const match = code.trim().match(/([A-Za-z])$/);
+  if (match) return match[1].toUpperCase();
+  return NARRATIVE_CHOICE_LETTERS[fallbackIndex] ?? String(fallbackIndex + 1);
+}
+
+export function getNextNarrativeChoiceGroupNum(
+  nodes: BoardNode[],
+  currentNodeId: string,
+): number {
+  const used = new Set<number>();
+  for (const n of nodes) {
+    if (n.id === currentNodeId) continue;
+    const cfg = n.fields.narrativeChoices;
+    if (cfg?.enabled && typeof cfg.choiceGroupNum === 'number' && cfg.choiceGroupNum >= 1) {
+      used.add(cfg.choiceGroupNum);
+    }
+  }
+  let candidate = 1;
+  while (used.has(candidate)) {
+    candidate += 1;
+  }
+  return candidate;
+}
+
+export function createNarrativeChoiceId(): string {
+  return `choice-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function createDefaultNarrativeChoices(groupNum: number): NarrativeChoicesConfig {
+  return {
+    enabled: true,
+    choiceGroupNum: groupNum,
+    items: [
+      { id: createNarrativeChoiceId(), code: formatNarrativeChoiceCode(groupNum, 0), text: '' },
+      { id: createNarrativeChoiceId(), code: formatNarrativeChoiceCode(groupNum, 1), text: '' },
+    ],
+  };
+}
+
+/** Dynamic parameter item for Challenge / Action / Outcome cards (supports plain number OR unified fx formula) */
 export interface CardParameterItem {
   exposeOnStage?: boolean;
   id: string;
   name: string;
   value: number;
+  /** 'value' (plain number + slider) vs 'formula' (fx expression referencing Properties & Parameters) */
+  valueMode?: 'value' | 'formula';
+  /** Selected variable / parameter keys in Step 1 of the fx formula editor */
+  formulaVariableIds?: string[];
+  /** Arithmetic formula string evaluated dynamically in Play (e.g. "Move Speed + Score * 0.5") */
+  formula?: string;
   unit?: string;
   min?: number;
   max?: number;
   step?: number;
 }
 
-/** Challenge card optional Related Behavior */
+/** Challenge card Behavior (a. Action, b. Direction, c. Parameters, d. Enabled On/Off) */
 export interface ChallengeBehaviorConfig {
+  id?: string;
   mode: 'template' | 'custom';
   direction?: string;
   action?: string;
   customText?: string;
+  parameters?: CardParameterItem[];
+  /** Default true; when false, data stays saved but behavior is inactive in Play */
+  enabled?: boolean;
+}
+
+/** Challenge card Spawning mechanism */
+export type ChallengeSpawnFrequency = 'once' | 'interval';
+
+export interface ChallengeSpawningConfig {
+  frequency: ChallengeSpawnFrequency;
+  /** Interval in seconds between spawns (used when frequency === 'interval') */
+  intervalSec: number;
+  /** Number of objects spawned each wave (used when frequency === 'interval') */
+  spawnCount: number;
+  /** Max simultaneous alive objects spawned by this Challenge card */
+  maxAlive: number;
 }
 
 /** Action card 3-part Control configuration */
 export type ControlDevice = 'keyboard' | 'mouse';
 export type ControlInteractionType =
   | 'press'
+  | 'hover'
   | 'hold'
   | 'release'
   | 'double-click'
@@ -71,6 +180,51 @@ export interface ActionControlConfig {
   interactionType: ControlInteractionType;
 }
 
+/** Action card structured Behavior (mirrors Challenge Behavior: a. Action, b. Direction, c. Action Parameters, d. Status) */
+export interface ActionBehaviorConfig {
+  /** Concrete executable action label/preset (e.g. jump, move, dash, fire, shield, crouch, or custom) */
+  action: string;
+  /** Direction (e.g. upward, downward, left, right, back and forth, toward target, in place, or custom) */
+  direction?: string;
+  /** Action-specific numeric or fx-formula parameters */
+  parameters?: CardParameterItem[];
+  /** Default true; when false, data stays saved but this Action is disabled in Play */
+  enabled?: boolean;
+}
+
+/** Action card Section 3 top-level category switcher */
+export type ActionCategoryMode =
+  | 'character-behavior'
+  | 'object-interaction'
+  | 'dialogue-choice';
+
+/** Six standard interaction types for Object Interaction & Dialogue Choice */
+export type ActionInteractionKind =
+  | 'click'
+  | 'hover'
+  | 'drag'
+  | 'press'
+  | 'select'
+  | 'toggle';
+
+export interface ActionObjectInteractionConfig {
+  /** Target Object or Game UI asset ID */
+  assetId?: string;
+  /** Click / Hover / Drag / Press / Select / Toggle */
+  interaction: ActionInteractionKind;
+}
+
+export interface ActionDialogueChoiceConfig {
+  /** Selected NarrativeChoiceItem.id from a Narration / Dialogue card */
+  choiceId?: string;
+  /** Cached choice code e.g. '1-A' */
+  choiceCode?: string;
+  /** Cached choice text e.g. '我愿意帮助你。' */
+  choiceText?: string;
+  /** Defaults to 'click' (actual input key/mouse is controlled by Section 2 Control) */
+  interaction: ActionInteractionKind;
+}
+
 /** Outcome card Related Properties rule (4 types × 4 operations) */
 export type NumberPropertyOp = 'set' | 'formula' | 'random' | 'reset';
 export type BooleanPropertyOp = 'set' | 'toggle' | 'formula' | 'reset';
@@ -82,6 +236,61 @@ export type OutcomePropertyOp =
   | ChoicePropertyOp
   | TextPropertyOp;
 
+/** Outcome card 3 switchable categories (adding-behavior preserved for legacy migration) */
+export type OutcomeCategory = 'adding' | 'adding-behavior' | 'changing' | 'property';
+export type OutcomeAddingKind = 'appearance' | 'behavior';
+export type OutcomeChangingKind = 'appearance' | 'behavior' | 'spawning';
+export type OutcomeAppearanceMode = 'state' | 'effects';
+export type OutcomeBehaviorMode = 'add' | 'change';
+export type ObjectBehaviorDimension = 'action' | 'direction' | 'parameters' | 'status';
+export type CharacterBehaviorDimension =
+  | 'action'
+  | 'control'
+  | 'direction'
+  | 'parameters'
+  | 'status';
+export type RandomStepUnit = 'integer' | '1dp' | '2dp';
+
+/** Structured Outcome -> Change -> Spawning configuration */
+export interface OutcomeSpawningChangeConfig {
+  /** Target Challenge card whose spawning config is modified */
+  targetCardId?: string;
+  /** New spawning configuration overriding the Challenge card's original spawning */
+  newSpawning: ChallengeSpawningConfig;
+}
+
+/** Structured Outcome -> Change -> Behavior configuration (supports Object Add/Change & Character Change) */
+export interface OutcomeBehaviorChangeConfig {
+  /** 'add' (objects only) vs 'change' (objects & characters; characters always use 'change') */
+  mode: OutcomeBehaviorMode;
+  /** Target existing Challenge card (for object) or Action card (for character) */
+  targetCardId?: string;
+  /** Specific behavior ID on the target Challenge card (for object -> change) */
+  targetBehaviorId?: string;
+
+  // Object -> Add: new behavior added to the object (Action, Direction, Parameters, Status default On)
+  addedBehavior?: ChallengeBehaviorConfig;
+
+  // Object -> Change: selected dimensions ('action' is a special-case full 4-part override)
+  objectDimensions?: ObjectBehaviorDimension[];
+  overrideObjectBehavior?: ChallengeBehaviorConfig;
+  newDirection?: string;
+  newObjectParameters?: CardParameterItem[];
+  newStatus?: boolean;
+
+  // Character -> Change (only change supported): follows Action card (Control + Action Behavior [Action, Direction, Parameters, Status])
+  characterDimensions?: CharacterBehaviorDimension[];
+  overrideCharacterActionText?: string;
+  overrideCharacterDirection?: string;
+  overrideCharacterControl?: ActionControlConfig;
+  overrideCharacterParameters?: CardParameterItem[];
+  overrideCharacterStatus?: boolean;
+  newCharacterControl?: ActionControlConfig;
+  newCharacterDirection?: string;
+  newCharacterParameters?: CardParameterItem[];
+  newCharacterStatus?: boolean;
+}
+
 export interface OutcomePropertyRule {
   id: string;
   /** References StateVariable.id */
@@ -92,6 +301,10 @@ export interface OutcomePropertyRule {
   /** Number random */
   randomMin?: number;
   randomMax?: number;
+  /** Number random unit/precision */
+  randomStepUnit?: RandomStepUnit;
+  /** Selected variable / parameter keys for Step 1 of Formula editor */
+  formulaVariableIds?: string[];
   /** Number / Boolean formula string */
   formula?: string;
   /** Boolean set */
@@ -107,6 +320,7 @@ export interface OutcomePropertyRule {
 
 /** Structured front-of-card fill-in prompt state for Challenge / Action / Outcome */
 export interface CardPromptInput {
+  outcomeMode?: "property" | "visual";
   mode: 'template' | 'custom';
   // Challenge: 2 switchable templates
   challengeTemplate?: 'obstacle-action' | 'scene-limit';
@@ -120,8 +334,26 @@ export interface CardPromptInput {
   actorName?: string;
   actorAssetId?: string;
   playerAction?: string;
-  // Outcome: [target asset or property] will [change]
-  outcomeMode?: 'property' | 'visual';
+  // Outcome: 3 switchable categories ('adding' | 'changing' | 'property')
+  outcomeCategory?: OutcomeCategory;
+  // Category 1: New Assets (sub-tabs: Appearance vs Behavior)
+  outcomeAddingKind?: OutcomeAddingKind;
+  outcomeAddingText?: string;
+  outcomeAutoAssetIds?: string[];
+  // Category 2: Changing existing things
+  outcomeChangingKind?: OutcomeChangingKind;
+  outcomeChangingTargetAssetId?: string;
+  outcomeChangingTargetLabel?: string;
+  outcomeChangingText?: string;
+  // Category 2 -> Behavior front fill-in ("[character/object]'s [existing action/challenge card] [what changed]")
+  outcomeBehaviorCardId?: string;
+  outcomeBehaviorCardLabel?: string;
+  outcomeBehaviorChangeText?: string;
+  // Category 1 -> Behavior front fill-in ("[object] adds new behavior [behavior text]")
+  outcomeNewBehaviorText?: string;
+  // Category 2 -> Spawning front fill-in ("[object]'s spawning [what changed]")
+  outcomeSpawningChangeText?: string;
+  // Category 3 (and legacy fallback): Property / target change
   outcomeTargetLabel?: string;
   outcomeTargetKind?: 'asset' | 'variable' | 'custom';
   outcomeTargetRef?: string;
@@ -132,7 +364,7 @@ export interface InferenceVariableOption {
   variable: {
     id: string;
     name: string;
-    type: 'number' | 'boolean' | 'choice' | 'text';
+    type: 'number' | 'boolean' | 'choice' | 'text' | 'timer';
     initialValue: number | boolean | string;
     options?: string[];
     ordered?: boolean;
@@ -152,31 +384,54 @@ export interface CardInferenceContext {
  */
 export interface CardFieldConfig {
   stageScoreFormula?: string;
-  stageTargetEffect?: 'open' | 'collect' | 'lock-camera' | 'follow-camera';
-  visualOutcome?: { assetId:string; effect:VisualEffectItem; duration:number; restore:boolean };
+  stageTargetEffect?: "open" | "collect" | "lock-camera" | "follow-camera";
+  visualOutcome?: { assetId: string; effect: VisualEffectItem; duration: number; restore: boolean };
   // Narration & Dialogue
   subtitlePosition?: SubtitlePosition;
   sceneTheme?: SceneTheme;
   playbackSettings?: PlaybackSettings;
+  narrativeChoices?: NarrativeChoicesConfig;
   // Challenge
   challengePattern?: ChallengePattern;
   challengeSpeed?: ChallengeSpeed;
   challengeVisual?: ChallengeVisual;
   relatedBehavior?: ChallengeBehaviorConfig | null;
+  relatedBehaviors?: ChallengeBehaviorConfig[];
+  challengeSpawning?: ChallengeSpawningConfig;
   // Action
+  actionCategory?: ActionCategoryMode;
+  /** Whether to show Character asset on stage for this Action (default true for character-behavior, false otherwise) */
+  showCharacterAsset?: boolean;
   actionMechanic?: ActionMechanic;
   keyBinding?: string;
   actionControl?: ActionControlConfig;
+  actionBehavior?: ActionBehaviorConfig;
+  actionObjectInteraction?: ActionObjectInteractionConfig;
+  actionDialogueChoice?: ActionDialogueChoiceConfig;
   // Outcome
   scoreDelta?: number;
   hpDelta?: number;
   outcomeVisual?: OutcomeVisualKind;
   relatedProperties?: OutcomePropertyRule[];
+  /** Category 1 (Adding): text message to display inside selected Panels & Windows asset */
+  outcomePanelMessages?: Record<string, string>;
+  /** Category 2 (Changing -> Appearance): target existing Character / Object / Background asset */
+  outcomeChangingAssetId?: string;
+  outcomeAppearanceMode?: OutcomeAppearanceMode;
+  outcomeTargetStateId?: string;
+  outcomeVisualEffects?: VisualEffectItem[];
+  /** Category 2 (Changing -> Behavior): add/change object or character behavior */
+  outcomeBehaviorChange?: OutcomeBehaviorChangeConfig;
+  /** Category 2 (Changing -> Spawning): override object Challenge spawning mechanism */
+  outcomeSpawningChange?: OutcomeSpawningChangeConfig;
+  // Flow Control (Group-only)
+  flowControl?: FlowControlConfig;
   // Shared numeric parameters (Challenge / Action / Outcome)
   relatedParameters?: CardParameterItem[];
 }
 
 export interface BoardNode {
+  guidedChallenge?: boolean;
   stageAuthored?: boolean;
   stageTemplate?: boolean;
   stageResetOnEntry?: boolean;
@@ -216,6 +471,8 @@ export interface BoardNode {
   availableWhen?: string;
   /** Optional Available When structured Event/Property condition group (for kind === 'group') */
   availableWhenGroup?: EdgeConditionGroup;
+  /** Optional Group-scoped properties (for kind === 'group', synced across reused groupDefId instances) */
+  properties?: StateVariable[];
 }
 
 export type EdgeType = 'association' | 'flow';
@@ -251,13 +508,17 @@ export const COMBO_FRAME_DEFAULT_HEIGHT = 280;
 export const COMBO_FRAME_MIN_WIDTH = 220;
 export const COMBO_FRAME_MIN_HEIGHT = 150;
 
+export function isActionOwnerKind(kind: NodeKind | undefined | null): boolean {
+  return kind === 'challenge' || kind === 'narration' || kind === 'dialogue';
+}
+
 export function inferDefaultEdgeType(
   fromNode: Pick<BoardNode, 'kind'> | undefined | null,
   toNode: Pick<BoardNode, 'kind'> | undefined | null,
 ): EdgeType {
   if (!fromNode || !toNode) return 'flow';
   if (
-    (fromNode.kind === 'challenge' && toNode.kind === 'action') ||
+    (isActionOwnerKind(fromNode.kind) && toNode.kind === 'action') ||
     (fromNode.kind === 'action' && toNode.kind === 'challenge')
   ) {
     return 'association';
@@ -284,8 +545,8 @@ export interface OnboardingChecklist {
 
 export type SpotlightStage = 'focus-build' | 'focus-play' | 'free';
 
-export const CARD_WIDTH = 268;
-export const CARD_EXPANDED_WIDTH = 352;
+export const CARD_WIDTH = 284;
+export const CARD_EXPANDED_WIDTH = 392;
 export const CARD_HEIGHT = 136;
 export const DRAFT_WIDTH = 236;
 export const DRAFT_HEIGHT = 132;
@@ -323,6 +584,12 @@ export function getNodeDimensions(node: BoardNode) {
     return {
       width: Math.max(GROUP_MIN_WIDTH, node.width ?? GROUP_DEFAULT_WIDTH),
       height: Math.max(GROUP_MIN_HEIGHT, node.height ?? GROUP_DEFAULT_HEIGHT),
+    };
+  }
+  if (node.kind === 'flow-control') {
+    return {
+      width: CARD_WIDTH,
+      height: CARD_HEIGHT,
     };
   }
   return { width: CARD_WIDTH, height: CARD_HEIGHT };
@@ -587,10 +854,67 @@ function cloneNodeFields(fields: CardFieldConfig): CardFieldConfig {
   return {
     ...fields,
     relatedParameters: fields.relatedParameters
-      ? fields.relatedParameters.map((p) => ({ ...p }))
+      ? fields.relatedParameters.map((p) => ({
+          ...p,
+          formulaVariableIds: p.formulaVariableIds ? [...p.formulaVariableIds] : undefined,
+        }))
+      : undefined,
+    narrativeChoices: fields.narrativeChoices
+      ? {
+          ...fields.narrativeChoices,
+          items: fields.narrativeChoices.items.map((c) => ({ ...c })),
+        }
+      : undefined,
+    relatedBehaviors: fields.relatedBehaviors
+      ? fields.relatedBehaviors.map((b) => ({
+          ...b,
+          parameters: b.parameters
+            ? b.parameters.map((p) => ({
+                ...p,
+                formulaVariableIds: p.formulaVariableIds ? [...p.formulaVariableIds] : undefined,
+              }))
+            : undefined,
+        }))
+      : undefined,
+    actionBehavior: fields.actionBehavior
+      ? {
+          ...fields.actionBehavior,
+          parameters: fields.actionBehavior.parameters
+            ? fields.actionBehavior.parameters.map((p) => ({
+                ...p,
+                formulaVariableIds: p.formulaVariableIds ? [...p.formulaVariableIds] : undefined,
+              }))
+            : undefined,
+        }
+      : undefined,
+    actionObjectInteraction: fields.actionObjectInteraction
+      ? { ...fields.actionObjectInteraction }
+      : undefined,
+    actionDialogueChoice: fields.actionDialogueChoice
+      ? { ...fields.actionDialogueChoice }
       : undefined,
     relatedProperties: fields.relatedProperties
-      ? fields.relatedProperties.map((r) => ({ ...r }))
+      ? fields.relatedProperties.map((r) => ({
+          ...r,
+          formulaVariableIds: r.formulaVariableIds ? [...r.formulaVariableIds] : undefined,
+        }))
+      : undefined,
+    outcomePanelMessages: fields.outcomePanelMessages
+      ? { ...fields.outcomePanelMessages }
+      : undefined,
+    outcomeVisualEffects: fields.outcomeVisualEffects
+      ? fields.outcomeVisualEffects.map((fx) => ({ ...fx }))
+      : undefined,
+    flowControl: fields.flowControl
+      ? {
+          ...fields.flowControl,
+          passedVariableIds: fields.flowControl.passedVariableIds
+            ? [...fields.flowControl.passedVariableIds]
+            : undefined,
+          passedParameterKeys: fields.flowControl.passedParameterKeys
+            ? [...fields.flowControl.passedParameterKeys]
+            : undefined,
+        }
       : undefined,
   };
 }
@@ -713,25 +1037,37 @@ export function cloneGroupSubtree(
     });
   }
 
+  const clonedHubs = new Map<string, string>();
+  const getClonedHub = (id?: string) => {
+    if (!id) return undefined;
+    const copy = clonedHubs.get(id) ?? 'sc-' + crypto.randomUUID();
+    clonedHubs.set(id, copy);
+    return copy;
+  };
   const internalClonedEdges: BoardEdge[] = [];
-  const clonedHubIds = new Map<string, string>();
   for (const e of edges) {
-    if (!subtreeSet.has(e.toId) || (e.fromId !== null && !subtreeSet.has(e.fromId))) continue;
-    const rand = Math.random().toString(36).slice(2, 6);
-    let sharedConditionId: string | undefined;
-    if (e.sharedConditionId) {
-      sharedConditionId = clonedHubIds.get(e.sharedConditionId) ?? 'sc-' + crypto.randomUUID();
-      clonedHubIds.set(e.sharedConditionId, sharedConditionId);
+    if (e.fromId === null && subtreeSet.has(e.toId)) {
+      const rand = Math.random().toString(36).slice(2, 6);
+      internalClonedEdges.push({
+        ...e,
+        id: `e-${ts}-${rand}`,
+        fromId: null,
+        toId: idMap.get(e.toId)!,
+        entryOffset: e.entryOffset ? { ...e.entryOffset } : undefined,
+        conditionGroup: cloneEdgeConditionGroup(e.conditionGroup),
+        sharedConditionId: getClonedHub(e.sharedConditionId),
+      });
+    } else if (e.fromId && subtreeSet.has(e.fromId) && subtreeSet.has(e.toId)) {
+      const rand = Math.random().toString(36).slice(2, 6);
+      internalClonedEdges.push({
+        ...e,
+        id: `e-${ts}-${rand}`,
+        fromId: idMap.get(e.fromId)!,
+        toId: idMap.get(e.toId)!,
+        conditionGroup: cloneEdgeConditionGroup(e.conditionGroup),
+        sharedConditionId: getClonedHub(e.sharedConditionId),
+      });
     }
-    internalClonedEdges.push({
-      ...e,
-      id: `e-${ts}-${rand}`,
-      fromId: e.fromId === null ? null : idMap.get(e.fromId)!,
-      toId: idMap.get(e.toId)!,
-      sharedConditionId,
-      entryOffset: e.entryOffset ? { ...e.entryOffset } : undefined,
-      conditionGroup: cloneEdgeConditionGroup(e.conditionGroup),
-    });
   }
 
   return {
@@ -826,6 +1162,7 @@ export function propagateGroupDefinitionFrom(
       groupCode: sourceGroup.groupCode,
       title: sourceGroup.title,
       note: sourceGroup.note,
+      properties: sourceGroup.properties,
     });
 
     const tDescIds = getDescendantNodeIds(targetGrp.id, nodes);
@@ -894,8 +1231,8 @@ export function propagateGroupDefinitionFrom(
     );
     const usedEdgeIds = new Set<string>();
     const targetEdgeIds = new Set(existingTargetEdges.map(edge => edge.id));
-    const usedHubIds = new Set(edges.filter(edge => !targetEdgeIds.has(edge.id)).map(edge => edge.sharedConditionId));
-    const targetHubIds = new Map<string, string>();
+    const usedHubs = new Set(edges.filter(edge => !targetEdgeIds.has(edge.id)).map(edge => edge.sharedConditionId));
+    const targetHubs = new Map<string, string>();
 
     for (const srcEdge of sourceInternalEdges) {
       const mappedFrom =
@@ -916,13 +1253,11 @@ export function propagateGroupDefinitionFrom(
 
       let sharedConditionId: string | undefined;
       if (srcEdge.sharedConditionId) {
-        sharedConditionId = targetHubIds.get(srcEdge.sharedConditionId);
-        if (!sharedConditionId) {
-          const existingHubId = existingMatch?.sharedConditionId;
-          sharedConditionId = existingHubId && !usedHubIds.has(existingHubId) ? existingHubId : 'sc-' + crypto.randomUUID();
-          targetHubIds.set(srcEdge.sharedConditionId, sharedConditionId);
-          usedHubIds.add(sharedConditionId);
-        }
+        const existingHub = existingMatch?.sharedConditionId;
+        sharedConditionId = targetHubs.get(srcEdge.sharedConditionId)
+          ?? (existingHub && !usedHubs.has(existingHub) ? existingHub : "sc-" + crypto.randomUUID());
+        targetHubs.set(srcEdge.sharedConditionId, sharedConditionId);
+        usedHubs.add(sharedConditionId);
       }
       rebuiltInternalEdges.push({
         ...srcEdge,
@@ -1101,6 +1436,22 @@ export const NODE_CATALOG: Record<NodeKind, NodeCatalogEntry> = {
     placeholderEn: 'Group name (e.g. Level 1, Forest Exploration)...',
     placeholderZh: '输入容器名称（如：Level 1、森林探索）...',
   },
+  'flow-control': {
+    family: 'control',
+    isPlayable: true,
+    surfaceBg: '#FAF5FF',
+    headerBg: '#F3E8FF',
+    borderColor: '#9333EA',
+    accentColor: '#7E22CE',
+    shapeClass: 'rounded-xl',
+    headerShapeClass: 'rounded-t-[10px]',
+    labelEn: 'Flow Control',
+    labelZh: '流程控制',
+    shortHintEn: 'Group-only: restart group, end group & pass data, or end game',
+    shortHintZh: '仅作用于机制组：重启机制组、结束并传递参数、或结束整局游戏',
+    placeholderEn: 'Choose how this Group restarts or ends...',
+    placeholderZh: '选择该机制组的重启、结束或停局方式...',
+  },
   draft: {
     family: 'draft',
     isPlayable: false,
@@ -1110,8 +1461,8 @@ export const NODE_CATALOG: Record<NodeKind, NodeCatalogEntry> = {
     accentColor: '#64748B',
     shapeClass: 'rounded-sm',
     headerShapeClass: 'rounded-t-[2px]',
-    labelEn: 'Draft Sticky',
-    labelZh: '草稿便签',
+    labelEn: 'Draft',
+    labelZh: '草稿',
     shortHintEn: 'Rough notes excluded from Play',
     shortHintZh: '记录未成型想法，不进入试玩',
     placeholderEn: 'Jot down rough ideas (one per line)...',
@@ -1119,12 +1470,85 @@ export const NODE_CATALOG: Record<NodeKind, NodeCatalogEntry> = {
   },
 };
 
+export function createDefaultFlowControlConfig(): FlowControlConfig {
+  return {
+    mode: 'restart-group',
+    restartResetScope: 'group-entry',
+    passedVariableIds: [],
+    passedParameterKeys: [],
+    endGameMessage: '',
+  };
+}
+
+export function resolveFlowControlConfig(
+  node: Pick<BoardNode, 'fields'>,
+): FlowControlConfig {
+  const fc = node.fields.flowControl;
+  return {
+    mode: fc?.mode ?? 'restart-group',
+    restartResetScope: fc?.restartResetScope ?? 'group-entry',
+    passedVariableIds: fc?.passedVariableIds ?? [],
+    passedParameterKeys: fc?.passedParameterKeys ?? [],
+    endGameMessage: fc?.endGameMessage ?? '',
+  };
+}
+
+export function formatFlowControlNote(
+  cfg: FlowControlConfig,
+  lang: Language,
+): string {
+  const isZh = lang === 'zh';
+  if (cfg.mode === 'restart-group') {
+    return isZh ? '重启机制组' : 'Restart Group';
+  }
+  if (cfg.mode === 'end-group') {
+    return isZh ? '结束机制组' : 'End Group';
+  }
+  const msg = cfg.endGameMessage?.trim();
+  if (msg) {
+    return isZh ? `结束游戏：${msg}` : `End Game: ${msg}`;
+  }
+  return isZh ? '结束游戏' : 'End Game';
+}
+
 export function createParameterId(): string {
   return `param-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
 export function createOutcomeRuleId(): string {
   return `rule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function resolveOutcomeAddingKind(
+  node: Pick<BoardNode, 'promptInput'>,
+): OutcomeAddingKind {
+  if (node.promptInput?.outcomeCategory === 'adding-behavior') return 'behavior';
+  return node.promptInput?.outcomeAddingKind ?? 'appearance';
+}
+
+export function resolveOutcomeCategory(
+  node: Pick<BoardNode, 'promptInput' | 'fields'>,
+): OutcomeCategory {
+  if (node.promptInput?.outcomeCategory) {
+    if (node.promptInput.outcomeCategory === 'adding-behavior') {
+      return 'adding';
+    }
+    return node.promptInput.outcomeCategory;
+  }
+  if (
+    node.promptInput?.outcomeTargetKind === 'variable' ||
+    (node.fields.relatedProperties?.length ?? 0) > 0
+  ) {
+    return 'property';
+  }
+  if (
+    node.promptInput?.outcomeTargetKind === 'asset' ||
+    Boolean(node.fields.outcomeChangingAssetId) ||
+    Boolean(node.fields.outcomeAppearanceMode)
+  ) {
+    return 'changing';
+  }
+  return 'adding';
 }
 
 export function createDefaultPromptInput(kind: NodeKind): CardPromptInput | undefined {
@@ -1148,8 +1572,13 @@ export function createDefaultPromptInput(kind: NodeKind): CardPromptInput | unde
   if (kind === 'outcome') {
     return {
       mode: 'template',
+      outcomeCategory: 'adding',
+      outcomeAddingText: '',
+      outcomeChangingKind: 'appearance',
+      outcomeChangingTargetLabel: '',
+      outcomeChangingText: '',
       outcomeTargetLabel: '',
-      outcomeTargetKind: 'custom',
+      outcomeTargetKind: 'variable',
       outcomeChange: '',
     };
   }
@@ -1205,6 +1634,66 @@ export function composeNoteFromPromptInput(
   }
 
   if (kind === 'outcome') {
+    const rawCat =
+      prompt.outcomeCategory ??
+      (prompt.outcomeTargetKind === 'variable'
+        ? 'property'
+        : prompt.outcomeTargetKind === 'asset'
+          ? 'changing'
+          : 'adding');
+    const isNewBehavior =
+      rawCat === 'adding-behavior' ||
+      (rawCat === 'adding' && prompt.outcomeAddingKind === 'behavior');
+    if (isNewBehavior) {
+      const target = (prompt.outcomeChangingTargetLabel ?? '').trim();
+      const behText = (prompt.outcomeNewBehaviorText ?? '').trim();
+      if (!target && !behText) return '';
+      if (isZh) {
+        if (target && behText) return `${target}新增加了一个${behText}`;
+        return target || behText;
+      }
+      if (target && behText) return `${target} adds behavior ${behText}`;
+      return target || behText;
+    }
+    if (rawCat === 'adding') {
+      const added = (prompt.outcomeAddingText ?? '').trim();
+      if (!added) return '';
+      return isZh ? `游戏中新加入了${added}` : `Game adds ${added}`;
+    }
+    if (rawCat === 'changing') {
+      const cKind = prompt.outcomeChangingKind ?? 'appearance';
+      if (cKind === 'spawning') {
+        const target = (prompt.outcomeChangingTargetLabel ?? '').trim();
+        const change = (prompt.outcomeSpawningChangeText ?? '').trim();
+        if (!target && !change) return '';
+        if (isZh) {
+          return target && change ? `${target}的出现方式${change}` : target || change;
+        }
+        return target && change ? `${target}'s spawning ${change}` : target || change;
+      }
+      if (cKind === 'behavior') {
+        const target = (prompt.outcomeChangingTargetLabel ?? '').trim();
+        const behLabel = (prompt.outcomeBehaviorCardLabel ?? '').trim();
+        const change = (prompt.outcomeBehaviorChangeText ?? '').trim();
+        if (!target && !behLabel && !change) return '';
+        if (isZh) {
+          const subject = target && behLabel ? `${target}的${behLabel}` : target || behLabel;
+          return subject && change ? `${subject}${change}` : subject || change;
+        }
+        const subject = target && behLabel ? `${target}'s ${behLabel}` : target || behLabel;
+        return subject && change ? `${subject} ${change}` : subject || change;
+      }
+      if (cKind !== 'appearance') return '';
+      const target = (prompt.outcomeChangingTargetLabel ?? '').trim();
+      const change = (prompt.outcomeChangingText ?? '').trim();
+      if (!target && !change) return '';
+      if (isZh) {
+        if (target && change) return `${target}${change}`;
+        return target || change;
+      }
+      if (target && change) return `${target} ${change}`;
+      return target || change;
+    }
     const target = (prompt.outcomeTargetLabel ?? '').trim();
     const change = (prompt.outcomeChange ?? '').trim();
     if (!target && !change) return '';
@@ -1353,9 +1842,22 @@ export function getDefaultKeyForMechanic(mechanic: ActionMechanic): string {
   }
 }
 
+export function resolveActionShowCharacterAsset(
+  node: Pick<BoardNode, 'fields'>,
+): boolean {
+  if (typeof node.fields.showCharacterAsset === 'boolean') {
+    return node.fields.showCharacterAsset;
+  }
+  const cat = node.fields.actionCategory ?? 'character-behavior';
+  return cat === 'character-behavior';
+}
+
 export function formatActionControlKey(control: ActionControlConfig | undefined): string {
   if (!control) return 'Space';
   if (control.device === 'mouse') {
+    if (control.interactionType === 'hover') return 'Hover';
+    if (control.interactionType === 'double-click') return 'Double Click';
+    if (control.interactionType === 'drag') return 'Drag';
     return control.input || 'Left Button';
   }
   if (control.input === 'custom') {
@@ -1393,7 +1895,7 @@ export function formatOutcomeRuleSummary(
     return isZh ? '重置为初始值' : 'reset to initial';
   }
 
-  if (t === 'number') {
+  if (t === 'number' || t === 'timer') {
     if (rule.op === 'set') {
       const val = rule.numberValue ?? 0;
       return isZh ? `设为 ${val}` : `be set to ${val}`;
@@ -1463,32 +1965,17 @@ function inferOutcomePropertyRule(
   const raw = (changeText || fullNote).trim();
   const s = raw.toLowerCase();
 
-  if (variable.type === 'number') {
+  if (variable.type === 'number' || variable.type === 'timer') {
     const base: OutcomePropertyRule = {
       id: `auto-prop-${variable.id}`,
       variableId: variable.id,
       op: 'formula',
       formula: `${fullKey} - 1`,
       numberValue: Number(variable.initialValue) || 0,
-      randomMin: 1,
-      randomMax: 5,
     };
 
     if (/重置|恢复初始|归位|reset/.test(s)) {
       return { ...base, op: 'reset' };
-    }
-
-    const randMatch = raw.match(/(?:随机|random)[^\d-]*(-?\d+(?:\.\d+)?)\s*(?:[-~到至]|to)\s*(-?\d+(?:\.\d+)?)/i);
-    if (randMatch) {
-      return {
-        ...base,
-        op: 'random',
-        randomMin: Number(randMatch[1]),
-        randomMax: Number(randMatch[2]),
-      };
-    }
-    if (/随机|random/.test(s)) {
-      return { ...base, op: 'random', randomMin: 1, randomMax: 6 };
     }
 
     const setMatch = raw.match(/(?:设为|设置为|变为|变成|改为|归零|清零|set\s+to|become|equals?|=)\s*(-?\d+(?:\.\d+)?)/i);
@@ -1547,7 +2034,7 @@ function inferOutcomePropertyRule(
       return { ...base, op: 'set', numberValue: Number(loneNum[1]) };
     }
 
-    return { ...base, op: 'formula', formula: '' };
+    return { ...base, op: 'formula', formula: `${fullKey} + 1` };
   }
 
   if (variable.type === 'boolean') {
@@ -1566,8 +2053,7 @@ function inferOutcomePropertyRule(
     if (/false|否|关闭|关掉|取消|失去|禁用|锁上|未|off|disable|lock|remove/i.test(s)) {
       return { ...base, op: 'set', booleanValue: false };
     }
-    if (/true|是|开启|启用|获得|打开|on|enable|unlock/i.test(s)) return {...base,op:'set',booleanValue:true};
-    return {...base,op:'formula',formula:''};
+    return { ...base, op: 'set', booleanValue: true };
   }
 
   if (variable.type === 'choice') {
@@ -1581,7 +2067,6 @@ function inferOutcomePropertyRule(
       stepWrap: 'stay',
     };
     if (/重置|恢复初始|reset/.test(s)) return { ...base, op: 'reset' };
-    if (/随机|random/.test(s)) return { ...base, op: 'random' };
     if (variable.ordered && /上一个|上一项|降级|倒退|previous|prev|back/.test(s)) {
       return { ...base, op: 'step', stepDirection: 'previous', stepWrap: 'stay' };
     }
@@ -1592,7 +2077,7 @@ function inferOutcomePropertyRule(
     if (matchedOpt) {
       return { ...base, op: 'set', choiceValue: matchedOpt };
     }
-    return {...base,op:'formula',formula:''};
+    return base;
   }
 
   // Text variable
@@ -1615,9 +2100,758 @@ function inferOutcomePropertyRule(
   return { ...base, op: 'set', textValue: raw };
 }
 
+export function createChallengeBehaviorId(): string {
+  return `beh-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function createDefaultChallengeSpawning(
+  overrides?: Partial<ChallengeSpawningConfig>,
+): ChallengeSpawningConfig {
+  const freq: ChallengeSpawnFrequency = overrides?.frequency ?? 'interval';
+  return {
+    frequency: freq,
+    intervalSec: overrides?.intervalSec ?? 2,
+    spawnCount: overrides?.spawnCount ?? 1,
+    maxAlive: overrides?.maxAlive ?? (freq === 'once' ? 1 : 3),
+  };
+}
+
+/**
+ * Resolves the normalized array of Challenge behaviors for a Challenge node,
+ * preserving full backwards compatibility with legacy single `relatedBehavior` + `relatedParameters`.
+ */
+export function resolveChallengeBehaviors(
+  node: BoardNode,
+  lang: Language = 'en',
+  inferred?: Partial<CardFieldConfig>,
+): ChallengeBehaviorConfig[] {
+  const rawList = node.fields.relatedBehaviors;
+  if (rawList !== undefined) {
+    return rawList.map((item, idx) => {
+      const actSrc =
+        item.mode === 'custom' ? (item.customText ?? '') : (item.action ?? '');
+      const defaults = buildChallengeBehaviorDefaults(
+        actSrc,
+        node.note,
+        lang,
+        item.direction,
+      );
+      const fallbackParams =
+        idx === 0 && node.fields.relatedParameters !== undefined
+          ? node.fields.relatedParameters
+          : defaults.params;
+      return {
+        ...item,
+        id: item.id || `beh-${idx + 1}`,
+        direction: item.direction?.trim() || defaults.defaultDirection,
+        parameters: item.parameters !== undefined ? item.parameters : fallbackParams,
+        enabled: item.enabled !== false,
+      };
+    });
+  }
+
+  const single =
+    node.fields.relatedBehavior !== undefined
+      ? node.fields.relatedBehavior
+      : inferred?.relatedBehavior;
+
+  if (single) {
+    const actSrc =
+      single.mode === 'custom' ? (single.customText ?? '') : (single.action ?? '');
+    const defaults = buildChallengeBehaviorDefaults(
+      actSrc,
+      node.note,
+      lang,
+      single.direction,
+    );
+    const params =
+      single.parameters !== undefined
+        ? single.parameters
+        : node.fields.relatedParameters !== undefined
+          ? node.fields.relatedParameters
+          : inferred?.relatedParameters !== undefined
+            ? inferred.relatedParameters
+            : defaults.params;
+    return [
+      {
+        ...single,
+        id: single.id || 'beh-primary',
+        direction: single.direction?.trim() || defaults.defaultDirection,
+        parameters: params,
+        enabled: single.enabled !== false,
+      },
+    ];
+  }
+
+  if (single === null) {
+    return [];
+  }
+
+  const fallbackAct = lang === 'zh' ? '移动' : 'moves';
+  const fallbackDir = lang === 'zh' ? '向左' : 'left';
+  const defaults = buildChallengeBehaviorDefaults(
+    fallbackAct,
+    node.note,
+    lang,
+    fallbackDir,
+  );
+  return [
+    {
+      id: 'beh-primary',
+      mode: 'template',
+      action: fallbackAct,
+      direction: defaults.defaultDirection,
+      parameters:
+        node.fields.relatedParameters !== undefined
+          ? node.fields.relatedParameters
+          : defaults.params,
+      enabled: true,
+    },
+  ];
+}
+
+/**
+ * Given a Challenge action phrase and optional surrounding text, returns:
+ * - resolved default direction (if text did not specify one)
+ * - action-bound behavior parameters with system defaults
+ */
+export function buildChallengeBehaviorDefaults(
+  actionText: string,
+  fullText: string,
+  lang: Language = 'en',
+  existingDirection?: string,
+): {
+  defaultDirection: string;
+  params: CardParameterItem[];
+} {
+  const isZh = lang === 'zh';
+  const actLower = actionText.toLowerCase();
+  const fullLower = fullText.toLowerCase();
+  const combined = `${actLower} ${fullLower}`;
+
+  const explicitSpeed = fullText.match(/(?:速度|速率|speed)[^\d]*(\d+(?:\.\d+)?)/i);
+  const speedBase = explicitSpeed
+    ? Number(explicitSpeed[1])
+    : /高速|很快|飞快|极快|极速|猛|急速|疾驰|fast|quick|rapid|swift/.test(combined)
+      ? 5
+      : /缓慢|很慢|慢速|慢慢|轻轻|悠闲|slow|gentle|lazy/.test(combined)
+        ? 1.5
+        : 3;
+
+  const explicitHeight = fullText.match(/(?:高度|高|海拔|height|altitude)[^\d]*(\d+(?:\.\d+)?)/i);
+  const explicitRange = fullText.match(/(?:范围|距离|半径|range|distance|radius)[^\d]*(\d+(?:\.\d+)?)/i);
+  const explicitCooldown = fullText.match(/(?:每隔?|间隔|interval|cd|cooldown)[^\d]*(\d+(?:\.\d+)?)/i);
+
+  let defaultDirection = existingDirection?.trim() || (isZh ? '向左' : 'left');
+  let params: CardParameterItem[];
+
+  if (/静止|不动|固定|原地|隐藏|存在|stationary|still|static|fixed|hidden|in\s+place/.test(actLower)) {
+    if (!existingDirection?.trim()) defaultDirection = isZh ? '原地' : 'in place';
+    params = [
+      {
+        id: 'auto-trigger-radius',
+        name: isZh ? '触发半径' : 'Trigger Radius',
+        value: explicitRange ? Number(explicitRange[1]) : 24,
+        unit: 'px',
+        min: 8,
+        max: 120,
+        step: 4,
+      },
+    ];
+  } else if (/掉|落|砸|降落|坠落|fall|drop/.test(actLower)) {
+    if (!existingDirection?.trim()) defaultDirection = isZh ? '向下' : 'downward';
+    params = [
+      {
+        id: 'auto-move-speed',
+        name: isZh ? '下落速度' : 'Fall Speed',
+        value: speedBase,
+        unit: isZh ? '格/秒' : 'u/s',
+        min: 0.5,
+        max: 15,
+        step: 0.5,
+      },
+      {
+        id: 'auto-gravity',
+        name: isZh ? '重力倍率' : 'Gravity',
+        value: 1,
+        unit: 'x',
+        min: 0.2,
+        max: 3,
+        step: 0.1,
+      },
+    ];
+  } else if (/飞|飘|盘旋|悬浮|fly|float|hover/.test(actLower)) {
+    if (!existingDirection?.trim()) defaultDirection = isZh ? '向左' : 'left';
+    params = [
+      {
+        id: 'auto-move-speed',
+        name: isZh ? '飞行速度' : 'Fly Speed',
+        value: speedBase === 3 ? 3.5 : speedBase,
+        unit: isZh ? '格/秒' : 'u/s',
+        min: 0.5,
+        max: 15,
+        step: 0.5,
+      },
+      {
+        id: 'auto-fly-height',
+        name: isZh ? '飞行高度' : 'Fly Height',
+        value: explicitHeight ? Number(explicitHeight[1]) : 56,
+        unit: 'px',
+        min: 0,
+        max: 140,
+        step: 8,
+      },
+    ];
+  } else if (/弹|跳|跃|bounce|hop|jump/.test(actLower)) {
+    if (!existingDirection?.trim()) defaultDirection = isZh ? '向左' : 'left';
+    params = [
+      {
+        id: 'auto-move-speed',
+        name: isZh ? '移动速度' : 'Move Speed',
+        value: speedBase === 3 ? 2.5 : speedBase,
+        unit: isZh ? '格/秒' : 'u/s',
+        min: 0.5,
+        max: 15,
+        step: 0.5,
+      },
+      {
+        id: 'auto-bounce-height',
+        name: isZh ? '弹跳高度' : 'Bounce Height',
+        value: explicitHeight ? Number(explicitHeight[1]) : 48,
+        unit: 'px',
+        min: 12,
+        max: 140,
+        step: 4,
+      },
+    ];
+  } else if (/滚|转|旋|roll|spin|rotate/.test(actLower)) {
+    if (!existingDirection?.trim()) defaultDirection = isZh ? '向左' : 'left';
+    params = [
+      {
+        id: 'auto-move-speed',
+        name: isZh ? '滚动速度' : 'Roll Speed',
+        value: speedBase === 3 ? 3.5 : speedBase,
+        unit: isZh ? '格/秒' : 'u/s',
+        min: 0.5,
+        max: 15,
+        step: 0.5,
+      },
+      {
+        id: 'auto-spin-rate',
+        name: isZh ? '旋转速度' : 'Spin Rate',
+        value: 2,
+        unit: isZh ? '圈/秒' : 'rps',
+        min: 0.5,
+        max: 8,
+        step: 0.5,
+      },
+    ];
+  } else if (/追|追踪|追击|跟踪|chase|follow|pursue/.test(actLower)) {
+    if (!existingDirection?.trim()) defaultDirection = isZh ? '朝向玩家' : 'toward player';
+    params = [
+      {
+        id: 'auto-move-speed',
+        name: isZh ? '追击速度' : 'Chase Speed',
+        value: speedBase,
+        unit: isZh ? '格/秒' : 'u/s',
+        min: 0.5,
+        max: 15,
+        step: 0.5,
+      },
+      {
+        id: 'auto-detect-range',
+        name: isZh ? '追踪范围' : 'Detect Range',
+        value: explicitRange ? Number(explicitRange[1]) : 260,
+        unit: 'px',
+        min: 60,
+        max: 400,
+        step: 20,
+      },
+    ];
+  } else if (/射|发射|吐|喷|攻击|shoot|fire|spit|launch/.test(actLower)) {
+    if (!existingDirection?.trim()) defaultDirection = isZh ? '朝向玩家' : 'toward player';
+    params = [
+      {
+        id: 'auto-projectile-speed',
+        name: isZh ? '弹幕速度' : 'Projectile Speed',
+        value: speedBase === 3 ? 5 : speedBase,
+        unit: isZh ? '格/秒' : 'u/s',
+        min: 1,
+        max: 20,
+        step: 0.5,
+      },
+      {
+        id: 'auto-fire-interval',
+        name: isZh ? '发射间隔' : 'Fire Interval',
+        value: explicitCooldown ? Number(explicitCooldown[1]) : 2,
+        unit: 's',
+        min: 0.3,
+        max: 10,
+        step: 0.1,
+      },
+    ];
+  } else if (/巡逻|摆动|往返|来回|patrol|swing|oscillat/.test(actLower)) {
+    if (!existingDirection?.trim()) defaultDirection = isZh ? '来回' : 'back and forth';
+    params = [
+      {
+        id: 'auto-move-speed',
+        name: isZh ? '巡逻速度' : 'Patrol Speed',
+        value: speedBase === 3 ? 2.5 : speedBase,
+        unit: isZh ? '格/秒' : 'u/s',
+        min: 0.5,
+        max: 15,
+        step: 0.5,
+      },
+      {
+        id: 'auto-patrol-range',
+        name: isZh ? '巡逻范围' : 'Patrol Range',
+        value: explicitRange ? Number(explicitRange[1]) : 120,
+        unit: 'px',
+        min: 40,
+        max: 300,
+        step: 10,
+      },
+    ];
+  } else {
+    if (!existingDirection?.trim()) defaultDirection = isZh ? '向左' : 'left';
+    params = [
+      {
+        id: 'auto-move-speed',
+        name: isZh ? '移动速度' : 'Move Speed',
+        value: speedBase,
+        unit: isZh ? '格/秒' : 'u/s',
+        min: 0.5,
+        max: 15,
+        step: 0.5,
+      },
+    ];
+  }
+
+  return { defaultDirection, params };
+}
+
+/** Concrete Challenge Object actions supported by the 2D Play & Preview engine */
+export type ChallengeExecutionKind =
+  | 'move'
+  | 'fall'
+  | 'fly'
+  | 'bounce'
+  | 'roll'
+  | 'patrol'
+  | 'fire'
+  | 'still';
+
+export const CHALLENGE_BEHAVIOR_PRESETS: {
+  kind: ChallengeExecutionKind;
+  zh: string;
+  en: string;
+}[] = [
+  { kind: 'move', zh: '移动', en: 'moves' },
+  { kind: 'fall', zh: '下落', en: 'falls' },
+  { kind: 'fly', zh: '飞行', en: 'flies' },
+  { kind: 'bounce', zh: '弹跳', en: 'bounces' },
+  { kind: 'roll', zh: '滚动 / 旋转', en: 'rolls' },
+  { kind: 'patrol', zh: '巡逻 / 来回', en: 'patrols' },
+  { kind: 'fire', zh: '发射攻击', en: 'fires' },
+  { kind: 'still', zh: '静止原地', en: 'stays still' },
+];
+
+export function parseChallengeExecutionKind(actionText: string): ChallengeExecutionKind {
+  const s = actionText.trim().toLowerCase();
+  if (!s) return 'move';
+  if (/静止|不动|固定|原地|隐藏|存在|stationary|still|static|fixed|hidden|in\s+place/.test(s)) {
+    return 'still';
+  }
+  if (/射|发射|开火|吐|喷|火球|激光|炮|攻击|shoot|fire|spit|launch|blast|laser/.test(s)) {
+    return 'fire';
+  }
+  if (/掉|落|砸|降落|坠落|fall|drop/.test(s)) {
+    return 'fall';
+  }
+  if (/飞|飘|盘旋|悬浮|fly|float|hover/.test(s)) {
+    return 'fly';
+  }
+  if (/弹|跳|跃|bounce|hop|jump/.test(s)) {
+    return 'bounce';
+  }
+  if (/滚|转|旋|roll|spin|rotate/.test(s)) {
+    return 'roll';
+  }
+  if (/巡逻|摆动|往返|来回|patrol|swing|oscillat/.test(s)) {
+    return 'patrol';
+  }
+  return 'move';
+}
+
+export type ActionExecutionKind =
+  | 'jump'
+  | 'move'
+  | 'dash'
+  | 'fire'
+  | 'shield'
+  | 'crouch'
+  | 'custom';
+
+export const ACTION_BEHAVIOR_PRESETS: {
+  kind: Exclude<ActionExecutionKind, 'custom'>;
+  zh: string;
+  en: string;
+}[] = [
+  { kind: 'jump', zh: '跳跃', en: 'jump' },
+  { kind: 'move', zh: '移动', en: 'move' },
+  { kind: 'dash', zh: '冲刺 / 闪避', en: 'dash' },
+  { kind: 'fire', zh: '发射 / 攻击', en: 'fire' },
+  { kind: 'shield', zh: '护盾 / 格挡', en: 'shield' },
+  { kind: 'crouch', zh: '下蹲 / 滑铲', en: 'crouch' },
+];
+
+export function parseActionExecutionKind(actionText: string): ActionExecutionKind {
+  const s = actionText.trim().toLowerCase();
+  if (!s) return 'custom';
+  if (/跳|跳跃|蹦|跃|jump|hop|leap/.test(s)) return 'jump';
+  if (/发射|射击|攻击|打|投掷|扔|施法|火球|激光|魔法|波|shoot|blast|fire|laser|attack|wave|cast|throw/.test(s)) {
+    return 'fire';
+  }
+  if (/挡|盾|防|格挡|护盾|抵挡|保护|block|shield|guard|defend|parry/.test(s)) {
+    return 'shield';
+  }
+  if (/蹲|下蹲|滑铲|俯身|crouch|duck|slide/.test(s)) return 'crouch';
+  if (/冲刺|加速|闪避|翻滚|dash|sprint|dodge|roll/.test(s)) return 'dash';
+  if (/移动|走|跑|行走|奔跑|向左|向右|向上|向下|前进|后退|move|walk|run|\bleft\b|\bright\b|\bup\b|\bdown\b/.test(s)) {
+    return 'move';
+  }
+  return 'custom';
+}
+
+export function actionKindToMechanic(kind: ActionExecutionKind): ActionMechanic {
+  if (kind === 'jump') return 'jump';
+  if (kind === 'shield') return 'shield';
+  if (kind === 'move' || kind === 'dash' || kind === 'crouch') return 'dodge';
+  return 'ability';
+}
+
+export function parseActionDirectionFromText(
+  text: string,
+  lang: Language = 'en',
+): string | undefined {
+  const isZh = lang === 'zh';
+  const s = text.toLowerCase();
+  if (/来回|左右|往返|back\s*and\s*forth/.test(s)) {
+    return isZh ? '来回' : 'back and forth';
+  }
+  if (/朝向目标|朝向敌人|瞄准|自动瞄准|toward\s*(?:target|enemy)|aim/.test(s)) {
+    return isZh ? '朝向目标' : 'toward target';
+  }
+  if (/原地|静止|不动|in\s+place|stationary|static/.test(s)) {
+    return isZh ? '原地' : 'in place';
+  }
+  if (/向左|往左|朝左|左移|后退|\bleft(?:ward|wards)?\b|\bback(?:ward)?\b/.test(s)) {
+    return isZh ? '向左' : 'left';
+  }
+  if (/向右|往右|朝右|右移|前进|\bright(?:ward|wards)?\b|\bforward\b/.test(s)) {
+    return isZh ? '向右' : 'right';
+  }
+  if (/向上|往上|朝上|上移|上升|\bup(?:ward|wards)?\b/.test(s)) {
+    return isZh ? '向上' : 'upward';
+  }
+  if (/向下|往下|朝下|下移|下落|\bdown(?:ward|wards)?\b/.test(s)) {
+    return isZh ? '向下' : 'downward';
+  }
+  return undefined;
+}
+
+/**
+ * Given an Action verb/label and optional surrounding text, returns concrete executable defaults:
+ * - kind & legacy mechanic
+ * - canonical preset label (or custom text)
+ * - default direction
+ * - default 3-part control
+ * - action-specific parameters
+ */
+export function buildActionBehaviorDefaults(
+  actionText: string,
+  fullText: string,
+  lang: Language = 'en',
+  existingDirection?: string,
+): {
+  kind: ActionExecutionKind;
+  mechanic: ActionMechanic;
+  defaultActionLabel: string;
+  defaultDirection: string;
+  defaultControl: ActionControlConfig;
+  params: CardParameterItem[];
+} {
+  const isZh = lang === 'zh';
+  const trimmedAct = actionText.trim();
+  const kind = parseActionExecutionKind(trimmedAct);
+  const mechanic = actionKindToMechanic(kind);
+  const combined = `${trimmedAct} ${fullText}`.trim();
+  const s = combined.toLowerCase();
+
+  const cooldownMatch = combined.match(/(?:冷却|间隔|cd|cooldown)[^\d]*(\d+(?:\.\d+)?)/i);
+  const numMatch = trimmedAct.match(/(\d+(?:\.\d+)?)/);
+  const parsedDir = parseActionDirectionFromText(combined, lang);
+
+  const preset = ACTION_BEHAVIOR_PRESETS.find((p) => p.kind === kind);
+  const defaultActionLabel = preset
+    ? isZh
+      ? preset.zh
+      : preset.en
+    : trimmedAct || (isZh ? '跳跃' : 'jump');
+
+  let defaultDirection = existingDirection?.trim() || parsedDir || '';
+  let defaultControl: ActionControlConfig = {
+    device: 'keyboard',
+    input: 'custom',
+    customKey: 'E',
+    interactionType: 'press',
+  };
+  let params: CardParameterItem[] = [];
+
+  if (kind === 'jump') {
+    if (!defaultDirection) defaultDirection = isZh ? '向上' : 'upward';
+    defaultControl = { device: 'keyboard', input: 'Space', interactionType: 'press' };
+    params = [
+      {
+        id: 'auto-jump-height',
+        name: isZh ? '跳跃高度' : 'Jump Height',
+        value: numMatch ? Math.max(40, Math.min(260, Number(numMatch[1]))) : 120,
+        unit: 'px',
+        min: 40,
+        max: 260,
+        step: 10,
+      },
+    ];
+  } else if (kind === 'fire') {
+    if (!defaultDirection) defaultDirection = isZh ? '向右' : 'right';
+    const usesMouse = /点击|鼠标|瞄准|click|mouse|aim/.test(s);
+    defaultControl = {
+      device: usesMouse ? 'mouse' : 'keyboard',
+      input: usesMouse ? 'Left Button' : 'custom',
+      customKey: usesMouse ? undefined : 'F',
+      interactionType: 'press',
+    };
+    params = [
+      {
+        id: 'auto-cooldown',
+        name: isZh ? '冷却时间' : 'Cooldown',
+        value: cooldownMatch ? Number(cooldownMatch[1]) : 0.5,
+        unit: 's',
+        min: 0.1,
+        max: 5,
+        step: 0.1,
+      },
+      {
+        id: 'auto-projectile-speed',
+        name: isZh ? '发射速度' : 'Projectile Speed',
+        value: 8,
+        unit: isZh ? '格/秒' : 'u/s',
+        min: 1,
+        max: 20,
+        step: 1,
+      },
+    ];
+  } else if (kind === 'shield') {
+    if (!defaultDirection) defaultDirection = isZh ? '原地' : 'in place';
+    defaultControl = {
+      device: 'keyboard',
+      input: 'custom',
+      customKey: 'Shift',
+      interactionType: 'hold',
+    };
+    params = [
+      {
+        id: 'auto-shield-duration',
+        name: isZh ? '护盾时长' : 'Shield Duration',
+        value: numMatch ? Number(numMatch[1]) : 1.5,
+        unit: 's',
+        min: 0.2,
+        max: 6,
+        step: 0.1,
+      },
+    ];
+  } else if (kind === 'crouch') {
+    if (!defaultDirection) defaultDirection = isZh ? '向下' : 'downward';
+    defaultControl = { device: 'keyboard', input: 'ArrowDown', interactionType: 'hold' };
+    params = [
+      {
+        id: 'auto-crouch-speed',
+        name: isZh ? '下蹲速度' : 'Crouch Speed',
+        value: 2,
+        unit: isZh ? '格/秒' : 'u/s',
+        min: 0.5,
+        max: 10,
+        step: 0.5,
+      },
+    ];
+  } else if (kind === 'dash') {
+    if (!defaultDirection) defaultDirection = isZh ? '向右' : 'right';
+    defaultControl = {
+      device: 'keyboard',
+      input: 'custom',
+      customKey: 'Shift',
+      interactionType: 'press',
+    };
+    params = [
+      {
+        id: 'auto-dash-distance',
+        name: isZh ? '冲刺距离' : 'Dash Distance',
+        value: numMatch ? Number(numMatch[1]) : 90,
+        unit: 'px',
+        min: 20,
+        max: 240,
+        step: 10,
+      },
+      {
+        id: 'auto-cooldown',
+        name: isZh ? '冷却时间' : 'Cooldown',
+        value: cooldownMatch ? Number(cooldownMatch[1]) : 1,
+        unit: 's',
+        min: 0.1,
+        max: 5,
+        step: 0.1,
+      },
+    ];
+  } else if (kind === 'move') {
+    if (!defaultDirection) defaultDirection = isZh ? '向右' : 'right';
+    let dirKey = 'ArrowRight';
+    if (/向左|\bleft\b/.test(defaultDirection.toLowerCase())) dirKey = 'ArrowLeft';
+    else if (/向上|\bup/.test(defaultDirection.toLowerCase())) dirKey = 'ArrowUp';
+    else if (/向下|\bdown/.test(defaultDirection.toLowerCase())) dirKey = 'ArrowDown';
+    defaultControl = { device: 'keyboard', input: dirKey, interactionType: 'hold' };
+    params = [
+      {
+        id: 'auto-move-speed',
+        name: isZh ? '移动速度' : 'Move Speed',
+        value: numMatch ? Number(numMatch[1]) : 5,
+        unit: isZh ? '格/秒' : 'u/s',
+        min: 0.5,
+        max: 15,
+        step: 0.5,
+      },
+    ];
+  } else {
+    if (!defaultDirection) defaultDirection = isZh ? '向右' : 'right';
+    if (/拖|拽|拉|画|瞄准|drag|pull|aim|draw/.test(s)) {
+      defaultControl = { device: 'mouse', input: 'Left Button', interactionType: 'drag' };
+      params = [
+        {
+          id: 'auto-drag-speed',
+          name: isZh ? '拖拽灵敏度' : 'Drag Speed',
+          value: 1,
+          unit: 'x',
+          min: 0.2,
+          max: 3,
+          step: 0.1,
+        },
+      ];
+    } else if (/点击|点开|翻开|挖|挖掘|拾取|捡|打开|选择|标记|插旗|放置|click|tap|dig|open|pick|select|flip|flag|place/.test(s)) {
+      const isRight = /右键|标记|插旗|right|flag/.test(s);
+      defaultControl = {
+        device: 'mouse',
+        input: isRight ? 'Right Button' : 'Left Button',
+        interactionType: 'press',
+      };
+      if (cooldownMatch) {
+        params = [
+          {
+            id: 'auto-cooldown',
+            name: isZh ? '冷却时间' : 'Cooldown',
+            value: Number(cooldownMatch[1]),
+            unit: 's',
+            min: 0.1,
+            max: 5,
+            step: 0.1,
+          },
+        ];
+      }
+    } else {
+      params = [
+        {
+          id: 'auto-cooldown',
+          name: isZh ? '冷却时间' : 'Cooldown',
+          value: cooldownMatch ? Number(cooldownMatch[1]) : 0.5,
+          unit: 's',
+          min: 0,
+          max: 10,
+          step: 0.1,
+        },
+      ];
+    }
+  }
+
+  return {
+    kind,
+    mechanic,
+    defaultActionLabel,
+    defaultDirection,
+    defaultControl,
+    params,
+  };
+}
+
+/**
+ * Resolves the normalized ActionBehaviorConfig for an Action node.
+ * Strictly prioritizes `node.fields.actionBehavior` (the detail card) over front fill-in text,
+ * while preserving full backward compatibility with legacy Action nodes.
+ */
+export function resolveActionBehavior(
+  node: BoardNode,
+  lang: Language = 'en',
+  inferred?: Partial<CardFieldConfig>,
+): ActionBehaviorConfig {
+  const existing = node.fields.actionBehavior;
+  if (existing) {
+    const defaults = buildActionBehaviorDefaults(
+      existing.action,
+      existing.action,
+      lang,
+      existing.direction,
+    );
+    return {
+      action: existing.action,
+      direction: existing.direction?.trim() || defaults.defaultDirection,
+      parameters:
+        existing.parameters !== undefined
+          ? existing.parameters
+          : node.fields.relatedParameters !== undefined
+            ? node.fields.relatedParameters
+            : defaults.params,
+      enabled: existing.enabled !== false,
+    };
+  }
+
+  const fromInferred = inferred?.actionBehavior;
+  if (fromInferred) {
+    return {
+      ...fromInferred,
+      parameters:
+        node.fields.relatedParameters !== undefined
+          ? node.fields.relatedParameters
+          : fromInferred.parameters,
+      enabled: fromInferred.enabled !== false,
+    };
+  }
+
+  const rawText =
+    node.promptInput?.mode !== 'custom'
+      ? (node.promptInput?.playerAction ?? '').trim() || node.note.trim()
+      : node.note.trim();
+  const defaults = buildActionBehaviorDefaults(rawText, node.note, lang);
+  return {
+    action: defaults.defaultActionLabel,
+    direction: defaults.defaultDirection,
+    parameters:
+      node.fields.relatedParameters !== undefined
+        ? node.fields.relatedParameters
+        : defaults.params,
+    enabled: true,
+  };
+}
+
 /**
  * Deterministic auto-inference from the card's front prompt & one-sentence description.
- * Populates context-aware defaults for Playback Settings, Related Behavior, 3-part Control,
+ * Populates context-aware defaults for Playback Settings, Behavior, Spawning, 3-part Control,
  * Related Properties, and Related Parameters without overwriting any manual edits.
  */
 export function inferCardFieldsFromText(
@@ -1673,15 +2907,11 @@ export function inferCardFieldsFromText(
   }
 
   if (kind === 'challenge') {
-    if (!trimmed) return {};
-
-    const isSceneLimitTemplate =
-      prompt?.mode !== 'custom' && prompt?.challengeTemplate === 'scene-limit';
     const rawActionClause =
-      prompt?.mode !== 'custom' && prompt?.challengeTemplate === 'obstacle-action'
-        ? (prompt.obstacleAction ?? '').trim()
-        : '';
-    const rawLimitClause = isSceneLimitTemplate ? (prompt?.sceneLimit ?? '').trim() : '';
+      prompt?.mode !== 'custom' ? (prompt?.obstacleAction ?? '').trim() : '';
+    const hasObstacleName =
+      prompt?.mode !== 'custom' && Boolean(prompt?.obstacle?.trim());
+    if (!trimmed && !rawActionClause && !hasObstacleName) return {};
 
     let challengePattern: ChallengePattern = 'ground-hazard';
     if (
@@ -1716,169 +2946,118 @@ export function inferCardFieldsFromText(
       challengeVisual = 'spike';
     }
 
-    const hasMotionWord =
-      /移动|靠近|接近|滚|飞|飘|掉|落|砸|冲|追|游|爬|跳|弹|发射|射出|滑|摆动|旋转|前进|后退|逼近|move|slide|roll|fall|drop|chase|approach|fly|float|bounce|shoot|swing|patrol|spin|rush|come/.test(
+    const behaviorSource = rawActionClause || trimmed;
+    const bs = behaviorSource.toLowerCase();
+
+    let direction = '';
+    const towardZh = behaviorSource.match(/(?:朝向|向着|向|往)([^，,。.\s]{1,8}?)(?=靠近|移动|滚|飞|冲|追|滑|逼近|发射|前进|跑|走)/);
+    const towardEn = behaviorSource.match(/\b(?:toward|towards|at)\s+(?:the\s+)?([a-z0-9_-]+)/i);
+
+    if (/来回|左右|往返|巡逻|摆动|back\s*and\s*forth|patrol|oscillat|swing/.test(bs)) {
+      direction = isZh ? '来回' : 'back and forth';
+    } else if (/从左[往向到至]右|向右|往右|朝右|右移|右边|右侧|右方|\bright(?:ward|wards)?\b/.test(bs)) {
+      direction = isZh ? '向右' : 'right';
+    } else if (/从右[往向到至]左|向左|往左|朝左|左移|左边|左侧|左方|\bleft(?:ward|wards)?\b/.test(bs)) {
+      direction = isZh ? '向左' : 'left';
+    } else if (/从上[往向到至]下|向下|往下|朝下|下移|下方|下边|掉落|落下|掉下|下落|坠落|砸下|从天|\bdown(?:ward|wards)?\b|\bfall(?:ing)?\b|\bdrop(?:ping)?\b/.test(bs)) {
+      direction = isZh ? '向下' : 'downward';
+    } else if (/从下[往向到至]上|向上|往上|朝上|上移|上方|上边|升起|上升|飞起|冒出|\bup(?:ward|wards)?\b|\bris(?:e|ing)\b/.test(bs)) {
+      direction = isZh ? '向上' : 'upward';
+    } else if (/随机|四处|random/.test(bs)) {
+      direction = isZh ? '随机方向' : 'randomly';
+    } else if (/静止|不动|固定|原地|stationary|still|static|fixed/.test(bs)) {
+      direction = isZh ? '原地' : 'in place';
+    } else if (towardZh) {
+      direction = `朝向${towardZh[1]}`;
+    } else if (towardEn) {
+      direction = `toward ${towardEn[1]}`;
+    } else if (/靠近|接近|追|逼近|approach|chase|follow/.test(bs)) {
+      direction = isZh ? '朝向玩家' : 'toward player';
+    }
+
+    // Preserve the student's actual action words, stripping duplicate direction prefix
+    let action = rawActionClause;
+    if (action && direction) {
+      action = action
+        .replace(/^(?:不断|持续|一直|慢慢|快速)?(?:从左[往向到至]右|从右[往向到至]左|从上[往向到至]下|从下[往向到至]上|向左|向右|向上|向下|往左|往右|往上|往下|朝左|朝右|朝上|朝下|来回|左右|往返|随机方向|原地)(?:边|侧|方)?/, '')
+        .replace(/^(?:不断|持续|一直|慢慢|快速)?(?:朝向|向着|向|往)[^，,。.\s]{1,8}?(?=靠近|移动|滚|飞|冲|追|滑|逼近|发射|前进|跑|走)/, '')
+        .replace(/\b(?:toward|towards)\s+(?:the\s+)?[a-z0-9_-]+/i, '')
+        .replace(/\b(?:to the\s+)?(?:left(?:ward|wards)?|right(?:ward|wards)?|up(?:ward|wards)?|down(?:ward|wards)?|back\s+and\s+forth|in\s+place)\b/i, '')
+        .trim();
+    }
+    if (!action) {
+      if (/滚|roll/.test(bs)) action = isZh ? '滚动' : 'rolls';
+      else if (/掉|落|砸|fall|drop/.test(bs)) action = isZh ? '下落' : 'falls';
+      else if (/飞|飘|float|fly/.test(bs)) action = isZh ? '飞行' : 'flies';
+      else if (/追|chase/.test(bs)) action = isZh ? '追击' : 'chases';
+      else if (/弹|跳|bounce|jump/.test(bs)) action = isZh ? '弹跳' : 'bounces';
+      else if (/射|发射|吐|shoot|fire/.test(bs)) action = isZh ? '发射攻击' : 'shoots';
+      else if (/巡逻|摆动|patrol|swing/.test(bs)) action = isZh ? '巡逻' : 'patrols';
+      else if (/静止|不动|固定|原地|隐藏|static|fixed|hidden/.test(bs)) action = isZh ? '静止' : 'stays still';
+      else if (/靠近|接近|滑|approach|slide/.test(bs)) action = isZh ? '靠近' : 'approaches';
+      else action = isZh ? '移动' : 'moves';
+    }
+
+    const { defaultDirection, params: relatedParameters } = buildChallengeBehaviorDefaults(
+      action,
+      trimmed,
+      lang,
+      direction,
+    );
+
+    const relatedBehavior: ChallengeBehaviorConfig = {
+      id: 'beh-primary',
+      mode: 'template',
+      action,
+      direction: direction || defaultDirection,
+      parameters: relatedParameters,
+      enabled: true,
+    };
+
+    // Infer Spawning configuration with sensible system defaults
+    const onceMentioned =
+      /(?:仅出现\s*1\s*次|只出现\s*[1一]\s*次|出现\s*[1一]\s*次|\bonce\b|one\s*time|single\s*spawn)/i.test(
         s,
       );
+    const intervalMatch = trimmed.match(/(?:每隔?|every)\s*(\d+(?:\.\d+)?)\s*(?:s|sec|秒)/i);
+    const waveCountMatch = trimmed.match(/(?:每次|出现|生成|spawn)\s*(\d+)\s*(?:只|个|波)?/i);
+    const maxAliveMatch = trimmed.match(/(?:最多|上限|同时|max(?:\s*alive)?)\s*(\d+)\s*(?:只|个)?/i);
 
-    // Scene-limit template is static by default unless motion is explicitly mentioned
-    const isStaticLimit =
-      (isSceneLimitTemplate && !hasMotionWord) ||
-      (/存在|隐藏|地雷|迷宫|限时|时间限制|禁区|棋盘|障碍墙|步数|视野|黑暗|hidden|mine|maze|time limit|countdown|board|wall|blocked|limit|only|trap/.test(
-        s,
-      ) &&
-        !hasMotionWord);
+    const isStaticBehavior =
+      /静止|不动|固定|原地|隐藏|static|fixed|hidden/.test(action.toLowerCase()) &&
+      !intervalMatch &&
+      !/不断|持续|一直|波次|keep|continuously|spawn|wave/.test(s);
 
-    let relatedBehavior: ChallengeBehaviorConfig | null = null;
-    const relatedParameters: CardParameterItem[] = [];
+    const frequency: ChallengeSpawnFrequency =
+      onceMentioned || isStaticBehavior ? 'once' : 'interval';
+    const intervalSec = intervalMatch
+      ? Math.max(0.5, Number(intervalMatch[1]))
+      : 2;
+    const spawnCount =
+      waveCountMatch && !onceMentioned
+        ? Math.max(1, Math.min(10, Number(waveCountMatch[1])))
+        : 1;
+    const maxAlive = maxAliveMatch
+      ? Math.max(1, Math.min(30, Number(maxAliveMatch[1])))
+      : frequency === 'once'
+        ? 1
+        : Math.max(3, spawnCount);
 
-    // Wait until student writes an action clause when using Obstacle-Action template
-    const hasOnlyObstacleName =
-      prompt?.mode !== 'custom' &&
-      prompt?.challengeTemplate === 'obstacle-action' &&
-      Boolean(prompt.obstacle?.trim()) &&
-      !rawActionClause;
-
-    if (!isStaticLimit && !hasOnlyObstacleName) {
-      const behaviorSource = rawActionClause || trimmed;
-      const bs = behaviorSource.toLowerCase();
-
-      let direction = '';
-      const towardZh = behaviorSource.match(/(?:朝向|向着|向|往)([^，,。.\s]{1,8}?)(?=靠近|移动|滚|飞|冲|追|滑|逼近|发射|前进|跑|走)/);
-      const towardEn = behaviorSource.match(/\b(?:toward|towards|at)\s+(?:the\s+)?([a-z0-9_-]+)/i);
-
-      if (/来回|左右|往返|巡逻|摆动|back\s*and\s*forth|patrol|oscillat|swing/.test(bs)) {
-        direction = isZh ? '来回' : 'back and forth';
-      } else if (/从左[往向到至]右|向右|往右|朝右|右移|右边|右侧|右方|\bright(?:ward|wards)?\b/.test(bs)) {
-        direction = isZh ? '向右' : 'right';
-      } else if (/从右[往向到至]左|向左|往左|朝左|左移|左边|左侧|左方|\bleft(?:ward|wards)?\b/.test(bs)) {
-        direction = isZh ? '向左' : 'left';
-      } else if (/从上[往向到至]下|向下|往下|朝下|下移|下方|下边|掉落|落下|掉下|下落|坠落|砸下|从天|\bdown(?:ward|wards)?\b|\bfall(?:ing)?\b|\bdrop(?:ping)?\b/.test(bs)) {
-        direction = isZh ? '向下' : 'downward';
-      } else if (/从下[往向到至]上|向上|往上|朝上|上移|上方|上边|升起|上升|飞起|冒出|\bup(?:ward|wards)?\b|\bris(?:e|ing)\b/.test(bs)) {
-        direction = isZh ? '向上' : 'upward';
-      } else if (/随机|四处|random/.test(bs)) {
-        direction = isZh ? '随机方向' : 'randomly';
-      } else if (/静止|不动|固定|原地|stationary|still|static|fixed/.test(bs)) {
-        direction = isZh ? '原地' : 'in place';
-      } else if (towardZh) {
-        direction = `朝向${towardZh[1]}`;
-      } else if (towardEn) {
-        direction = `toward ${towardEn[1]}`;
-      } else if (/靠近|接近|追|逼近|approach|chase|follow/.test(bs)) {
-        direction = isZh ? '朝向玩家' : 'toward player';
-      } else if (hasMotionWord) {
-        direction = isZh ? '向左' : 'left';
-      }
-
-      // Preserve the student's actual action words instead of replacing with a generic canned phrase
-      let action = rawActionClause;
-      if (action && direction) {
-        // Strip leading duplicate direction phrase so direction + action reads naturally
-        action = action
-          .replace(/^(?:不断|持续|一直|慢慢|快速)?(?:从左[往向到至]右|从右[往向到至]左|从上[往向到至]下|从下[往向到至]上|向左|向右|向上|向下|往左|往右|往上|往下|朝左|朝右|朝上|朝下|来回|左右|往返|随机方向|原地)(?:边|侧|方)?/, '')
-          .replace(/^(?:不断|持续|一直|慢慢|快速)?(?:朝向|向着|向|往)[^，,。.\s]{1,8}?(?=靠近|移动|滚|飞|冲|追|滑|逼近|发射|前进|跑|走)/, '')
-          .replace(/\b(?:toward|towards)\s+(?:the\s+)?[a-z0-9_-]+/i, '')
-          .replace(/\b(?:to the\s+)?(?:left(?:ward|wards)?|right(?:ward|wards)?|up(?:ward|wards)?|down(?:ward|wards)?|back\s+and\s+forth|in\s+place)\b/i, '')
-          .trim();
-      }
-      if (!action) {
-        if (/滚|roll/.test(bs)) action = isZh ? '滚动' : 'rolls';
-        else if (/掉|落|砸|fall|drop/.test(bs)) action = isZh ? '下落' : 'falls';
-        else if (/飞|飘|float|fly/.test(bs)) action = isZh ? '飞行' : 'flies';
-        else if (/追|chase/.test(bs)) action = isZh ? '追击' : 'chases';
-        else if (/弹|跳|bounce|jump/.test(bs)) action = isZh ? '弹跳' : 'bounces';
-        else if (/射|发射|吐|shoot|fire/.test(bs)) action = isZh ? '发射攻击' : 'shoots';
-        else if (/靠近|接近|滑|approach|slide/.test(bs)) action = isZh ? '靠近' : 'approaches';
-        else action = rawActionClause || (isZh ? '移动' : 'moves');
-      }
-
-      relatedBehavior = {
-        mode: 'template',
-        direction,
-        action,
-      };
-
-      const explicitSpeed = trimmed.match(/(?:速度|速率|speed)[^\d]*(\d+(?:\.\d+)?)/i);
-      const speedDefault = explicitSpeed
-        ? Number(explicitSpeed[1])
-        : challengeSpeed === 'fast'
-          ? 5
-          : challengeSpeed === 'slow'
-            ? 1.5
-            : 3;
-
-      if (hasMotionWord || rawActionClause) {
-        relatedParameters.push({
-          id: 'auto-move-speed',
-          name: isZh ? '移动速度' : 'Move Speed',
-          value: speedDefault,
-          unit: isZh ? '格/秒' : 'u/s',
-          min: 0.5,
-          max: 15,
-          step: 0.5,
-        });
-      }
-
-      const intervalMatch = trimmed.match(/(?:每隔?|every)\s*(\d+(?:\.\d+)?)\s*(?:s|sec|秒)/i);
-      if (intervalMatch || /不断|持续|一直|波次|keep|continuously|spawn|wave/.test(s)) {
-        relatedParameters.push({
-          id: 'auto-spawn-interval',
-          name: isZh ? '出现间隔' : 'Spawn Interval',
-          value: intervalMatch ? Number(intervalMatch[1]) : 2,
-          unit: 's',
-          min: 0.5,
-          max: 10,
-          step: 0.5,
-        });
-      }
-    } else if (isStaticLimit) {
-      const limitSrc = rawLimitClause || trimmed;
-      const timeMatch = limitSrc.match(/(\d+(?:\.\d+)?)\s*(?:s|sec|second|seconds|秒)/i);
-      const stepMatch = limitSrc.match(/(\d+)\s*(?:步|次|回合|moves?|steps?|turns?)/i);
-      const countMatch = limitSrc.match(/(\d+)\s*(?:个|颗|枚|座|道|处|mines?|bombs?|traps?|walls?)/i);
-
-      if (timeMatch || /限时|倒计时|时间限制|time\s*limit|countdown|timer/.test(s)) {
-        relatedParameters.push({
-          id: 'auto-time-limit',
-          name: isZh ? '限制时长' : 'Time Limit',
-          value: timeMatch ? Number(timeMatch[1]) : 30,
-          unit: 's',
-          min: 5,
-          max: 180,
-          step: 5,
-        });
-      }
-      if (stepMatch || /步数|最多走|moves?|steps?/.test(s)) {
-        relatedParameters.push({
-          id: 'auto-step-limit',
-          name: isZh ? '步数限制' : 'Move Limit',
-          value: stepMatch ? Number(stepMatch[1]) : 10,
-          unit: isZh ? '步' : '',
-          min: 1,
-          max: 50,
-          step: 1,
-        });
-      }
-      if (countMatch || /地雷|炸弹|陷阱|障碍|mine|bomb|trap/.test(s)) {
-        relatedParameters.push({
-          id: 'auto-hazard-count',
-          name: isZh ? '数量' : 'Hazard Count',
-          value: countMatch ? Number(countMatch[1]) : 6,
-          unit: isZh ? '个' : '',
-          min: 1,
-          max: 30,
-          step: 1,
-        });
-      }
-    }
+    const challengeSpawning = createDefaultChallengeSpawning({
+      frequency,
+      intervalSec,
+      spawnCount,
+      maxAlive,
+    });
 
     return {
       challengePattern,
       challengeSpeed,
       challengeVisual,
       relatedBehavior,
+      relatedBehaviors: [relatedBehavior],
       relatedParameters: relatedParameters.length > 0 ? relatedParameters : undefined,
+      challengeSpawning,
     };
   }
 
@@ -1887,184 +3066,11 @@ export function inferCardFieldsFromText(
       prompt?.mode !== 'custom' ? (prompt?.playerAction ?? '').trim() : trimmed;
     if (!actionText && !trimmed) return {};
     const targetText = actionText || trimmed;
-    const sAct = targetText.toLowerCase();
 
-    let actionMechanic: ActionMechanic = 'ability';
-    let actionControl: ActionControlConfig = {
-      device: 'keyboard',
-      input: 'custom',
-      customKey: 'E',
-      interactionType: 'press',
-    };
-    const relatedParameters: CardParameterItem[] = [];
-
-    const cooldownMatch = trimmed.match(/(?:冷却|间隔|cd|cooldown)[^\d]*(\d+(?:\.\d+)?)/i);
-    const numMatch = targetText.match(/(\d+(?:\.\d+)?)/);
-
-    if (/跳|跳跃|蹦|跃|jump|hop|leap/.test(sAct)) {
-      actionMechanic = 'jump';
-      actionControl = { device: 'keyboard', input: 'Space', interactionType: 'press' };
-      relatedParameters.push({
-        id: 'auto-jump-height',
-        name: isZh ? '跳跃高度' : 'Jump Height',
-        value: numMatch ? Math.max(40, Math.min(260, Number(numMatch[1]))) : 120,
-        unit: 'px',
-        min: 40,
-        max: 260,
-        step: 10,
-      });
-    } else if (/发射|射击|攻击|打|投掷|扔|施法|火球|激光|魔法|波|shoot|blast|fire|laser|attack|wave|cast|throw/.test(sAct)) {
-      actionMechanic = 'ability';
-      const usesMouse = /点击|鼠标|瞄准|click|mouse|aim/.test(s);
-      actionControl = {
-        device: usesMouse ? 'mouse' : 'keyboard',
-        input: usesMouse ? 'Left Button' : 'custom',
-        customKey: usesMouse ? undefined : 'F',
-        interactionType: 'press',
-      };
-      relatedParameters.push(
-        {
-          id: 'auto-cooldown',
-          name: isZh ? '冷却时间' : 'Cooldown',
-          value: cooldownMatch ? Number(cooldownMatch[1]) : 0.5,
-          unit: 's',
-          min: 0.1,
-          max: 5,
-          step: 0.1,
-        },
-        {
-          id: 'auto-projectile-speed',
-          name: isZh ? '发射速度' : 'Projectile Speed',
-          value: 8,
-          unit: isZh ? '格/秒' : 'u/s',
-          min: 1,
-          max: 20,
-          step: 1,
-        },
-      );
-    } else if (/挡|盾|防|格挡|护盾|抵挡|保护|block|shield|guard|defend|parry/.test(sAct)) {
-      actionMechanic = 'shield';
-      actionControl = {
-        device: 'keyboard',
-        input: 'custom',
-        customKey: 'Shift',
-        interactionType: 'hold',
-      };
-      relatedParameters.push({
-        id: 'auto-shield-duration',
-        name: isZh ? '护盾时长' : 'Shield Duration',
-        value: numMatch ? Number(numMatch[1]) : 1.5,
-        unit: 's',
-        min: 0.2,
-        max: 6,
-        step: 0.1,
-      });
-    } else if (/拖|拽|拉|画|瞄准|drag|pull|aim|draw/.test(sAct)) {
-      actionMechanic = 'ability';
-      actionControl = { device: 'mouse', input: 'Left Button', interactionType: 'drag' };
-      relatedParameters.push({
-        id: 'auto-drag-speed',
-        name: isZh ? '拖拽灵敏度' : 'Drag Speed',
-        value: 1,
-        unit: 'x',
-        min: 0.2,
-        max: 3,
-        step: 0.1,
-      });
-    } else if (/蹲|下蹲|滑铲|俯身|crouch|duck|slide/.test(sAct)) {
-      actionMechanic = 'dodge';
-      actionControl = { device: 'keyboard', input: 'ArrowDown', interactionType: 'hold' };
-      relatedParameters.push({
-        id: 'auto-crouch-speed',
-        name: isZh ? '下蹲速度' : 'Crouch Speed',
-        value: 2,
-        unit: isZh ? '格/秒' : 'u/s',
-        min: 0.5,
-        max: 10,
-        step: 0.5,
-      });
-    } else if (/冲刺|加速|闪避|翻滚|dash|sprint|dodge|roll/.test(sAct)) {
-      actionMechanic = 'dodge';
-      actionControl = {
-        device: 'keyboard',
-        input: 'custom',
-        customKey: 'Shift',
-        interactionType: 'press',
-      };
-      relatedParameters.push(
-        {
-          id: 'auto-dash-distance',
-          name: isZh ? '冲刺距离' : 'Dash Distance',
-          value: numMatch ? Number(numMatch[1]) : 90,
-          unit: 'px',
-          min: 20,
-          max: 240,
-          step: 10,
-        },
-        {
-          id: 'auto-cooldown',
-          name: isZh ? '冷却时间' : 'Cooldown',
-          value: cooldownMatch ? Number(cooldownMatch[1]) : 1,
-          unit: 's',
-          min: 0.1,
-          max: 5,
-          step: 0.1,
-        },
-      );
-    } else if (/移动|走|跑|向左|向右|向上|向下|前进|后退|move|walk|run|\bleft\b|\bright\b|\bup\b|\bdown\b/.test(sAct)) {
-      actionMechanic = 'dodge';
-      let dirKey = 'ArrowRight';
-      if (/向左|\bleft\b/.test(sAct)) dirKey = 'ArrowLeft';
-      else if (/向上|\bup\b/.test(sAct)) dirKey = 'ArrowUp';
-      else if (/向下|\bdown\b/.test(sAct)) dirKey = 'ArrowDown';
-      actionControl = { device: 'keyboard', input: dirKey, interactionType: 'hold' };
-      relatedParameters.push({
-        id: 'auto-move-speed',
-        name: isZh ? '移动速度' : 'Move Speed',
-        value: numMatch ? Number(numMatch[1]) : 5,
-        unit: isZh ? '格/秒' : 'u/s',
-        min: 0.5,
-        max: 15,
-        step: 0.5,
-      });
-    } else if (/点击|点开|翻开|挖|挖掘|拾取|捡|打开|选择|标记|插旗|放置|click|tap|dig|open|pick|select|flip|flag|place/.test(sAct)) {
-      actionMechanic = 'ability';
-      const isRight = /右键|标记|插旗|right|flag/.test(sAct);
-      actionControl = {
-        device: 'mouse',
-        input: isRight ? 'Right Button' : 'Left Button',
-        interactionType: 'press',
-      };
-      if (cooldownMatch) {
-        relatedParameters.push({
-          id: 'auto-cooldown',
-          name: isZh ? '冷却时间' : 'Cooldown',
-          value: Number(cooldownMatch[1]),
-          unit: 's',
-          min: 0.1,
-          max: 5,
-          step: 0.1,
-        });
-      }
-    } else {
-      // Genuine generic action: do NOT force Jump Height
-      actionMechanic = 'ability';
-      actionControl = {
-        device: 'keyboard',
-        input: 'custom',
-        customKey: 'E',
-        interactionType: 'press',
-      };
-      relatedParameters.push({
-        id: 'auto-cooldown',
-        name: isZh ? '冷却时间' : 'Cooldown',
-        value: cooldownMatch ? Number(cooldownMatch[1]) : 0.5,
-        unit: 's',
-        min: 0,
-        max: 10,
-        step: 0.1,
-      });
-    }
+    const defaults = buildActionBehaviorDefaults(targetText, trimmed, lang);
+    const actionMechanic: ActionMechanic = defaults.mechanic;
+    let actionControl: ActionControlConfig = { ...defaults.defaultControl };
+    const relatedParameters: CardParameterItem[] = defaults.params.map((p) => ({ ...p }));
 
     // Explicit input/interaction overrides from user wording
     if (/右键|right\s*(?:click|button)/.test(s)) {
@@ -2082,10 +3088,18 @@ export function inferCardFieldsFromText(
       actionControl = { ...actionControl, interactionType: 'release' };
     }
 
+    const actionBehavior: ActionBehaviorConfig = {
+      action: defaults.defaultActionLabel,
+      direction: defaults.defaultDirection,
+      parameters: relatedParameters.map((p) => ({ ...p })),
+      enabled: true,
+    };
+
     return {
       actionMechanic,
       keyBinding: formatActionControlKey(actionControl),
       actionControl,
+      actionBehavior,
       relatedParameters: relatedParameters.length > 0 ? relatedParameters : undefined,
     };
   }
@@ -2110,13 +3124,99 @@ export function inferCardFieldsFromText(
       outcomeVisual = 'celebrate';
     }
 
-    // Dynamically infer Related Properties from picked variable OR variable mentioned in text
+    const category: OutcomeCategory | undefined = prompt?.outcomeCategory;
+
+    // Infer visual effects when Outcome is in Changing -> Appearance (or text describes visual change)
+    const inferVisualEffectsFromText = (text: string): VisualEffectItem[] => {
+      const lower = text.toLowerCase();
+      const fx: VisualEffectItem[] = [];
+      const addType = (type: VisualEffectType, overrides?: Partial<VisualEffectItem>) => {
+        if (fx.some((item) => item.type === type)) return;
+        const base = createDefaultVisualEffect(type);
+        fx.push((overrides ? { ...base, ...overrides } : base) as VisualEffectItem);
+      };
+
+      if (/消失|消散|淡出|渐隐|fade\s*out|disappear|vanish/.test(lower)) {
+        addType('fade', { startOpacity: 100, endOpacity: 0, duration: 0.8, easing: 'ease-out' });
+      } else if (/淡入|渐显|fade\s*in|fade/.test(lower)) {
+        addType('fade', { startOpacity: 0, endOpacity: 100, duration: 0.8, easing: 'ease-in' });
+      }
+      if (/隐藏|隐身|看不见|\bhide\b|invisible|hidden/.test(lower)) {
+        addType('visibility', { visible: false });
+      } else if (/重新出现|显形|变可见|\bshow\b|visible|reappear/.test(lower)) {
+        addType('visibility', { visible: true });
+      }
+      if (/发光|闪耀|亮起|光晕|glow|shine|luminous|neon/.test(lower)) {
+        addType('glow');
+      }
+      if (/闪烁|一闪|blink|flash|flicker/.test(lower)) {
+        addType('flash');
+      }
+      if (/震动|抖动|摇晃|shake|vibrate|tremble/.test(lower)) {
+        addType('shake');
+      }
+      if (/脉冲|呼吸|放大缩小|pulse|breathe|throb/.test(lower)) {
+        addType('pulse');
+      }
+      if (/模糊|虚化|blur|fuzzy/.test(lower)) {
+        addType('blur');
+      }
+      if (/黑白|灰度|去色|变灰|grayscale|greyscale|monochrome/.test(lower)) {
+        addType('grayscale');
+      }
+      if (/半透明|透明|translucent|transparent|opacity|ghost/.test(lower)) {
+        addType('opacity', { value: 45 });
+      }
+      if (/变暗|暗淡|dim|darken/.test(lower)) {
+        addType('brightness', { value: 45 });
+      } else if (/变亮|提亮|bright|brighten/.test(lower)) {
+        addType('brightness', { value: 155 });
+      }
+      if (/阴影|影子|shadow/.test(lower)) {
+        addType('shadow');
+      }
+      if (/像素|pixel|8-bit|8bit/.test(lower)) {
+        addType('pixelate');
+      }
+      return fx;
+    };
+
+    if (category === 'adding' || category === 'adding-behavior') {
+      return {
+        scoreDelta,
+        hpDelta,
+        outcomeVisual,
+        ...(category === 'adding-behavior' && prompt?.outcomeChangingTargetAssetId
+          ? { outcomeChangingAssetId: prompt.outcomeChangingTargetAssetId }
+          : {}),
+      };
+    }
+
+    if (category === 'changing') {
+      const changingText =
+        prompt?.mode !== 'custom' ? (prompt?.outcomeChangingText ?? '').trim() : trimmed;
+      const inferredEffects = inferVisualEffectsFromText(changingText || trimmed);
+      const targetAssetId = prompt?.outcomeChangingTargetAssetId;
+      return {
+        scoreDelta,
+        hpDelta,
+        outcomeVisual,
+        ...(targetAssetId ? { outcomeChangingAssetId: targetAssetId } : {}),
+        ...(inferredEffects.length > 0
+          ? {
+              outcomeAppearanceMode: 'effects' as OutcomeAppearanceMode,
+              outcomeVisualEffects: inferredEffects,
+            }
+          : {}),
+      };
+    }
+
+    // Category 'property' or legacy custom mode: infer Related Properties
     let matchedVar: InferenceVariableOption | undefined;
     if (prompt?.mode !== 'custom' && prompt?.outcomeTargetKind === 'variable' && prompt.outcomeTargetRef) {
       matchedVar = scopedVars.find((v) => v.variable.id === prompt.outcomeTargetRef);
     }
     if (!matchedVar && scopedVars.length > 0) {
-      // Match longest fullKey or variable.name mentioned in the note
       const sorted = [...scopedVars].sort(
         (a, b) => b.fullKey.length - a.fullKey.length,
       );
@@ -2135,39 +3235,15 @@ export function inferCardFieldsFromText(
       relatedProperties.push(inferOutcomePropertyRule(matchedVar, changeClause, trimmed));
     }
 
-    // Optional related parameters only when physical/timed consequence is mentioned
-    const relatedParameters: CardParameterItem[] = [];
-    const knockMatch = trimmed.match(/(?:击退|震退|撤退|弹开|弹飞|knockback|push|recoil|bounce)[^\d]*(\d+(?:\.\d+)?)/i);
-    if (knockMatch || /击退|震退|撤退|弹开|弹飞|knockback|push|recoil|bounce/.test(s)) {
-      relatedParameters.push({
-        id: 'auto-knockback',
-        name: isZh ? '击退距离' : 'Knockback Distance',
-        value: knockMatch ? Number(knockMatch[1]) : 60,
-        unit: 'px',
-        min: 10,
-        max: 240,
-        step: 10,
-      });
-    }
-    const durMatch = trimmed.match(/(?:眩晕|僵直|无敌|冷却|停顿|延迟|持续|stun|freeze|invincible|delay|duration)[^\d]*(\d+(?:\.\d+)?)/i);
-    if (durMatch || /眩晕|僵直|无敌|停顿|延迟|stun|freeze|invincible|delay/.test(s)) {
-      relatedParameters.push({
-        id: 'auto-effect-duration',
-        name: isZh ? '持续时间' : 'Duration',
-        value: durMatch ? Number(durMatch[1]) : 0.8,
-        unit: 's',
-        min: 0.1,
-        max: 5,
-        step: 0.1,
-      });
-    }
+    const inferredEffects =
+      prompt?.mode === 'custom' ? inferVisualEffectsFromText(trimmed) : [];
 
     return {
       scoreDelta,
       hpDelta,
       outcomeVisual,
       relatedProperties: relatedProperties.length > 0 ? relatedProperties : undefined,
-      relatedParameters: relatedParameters.length > 0 ? relatedParameters : undefined,
+      ...(inferredEffects.length > 0 ? { outcomeVisualEffects: inferredEffects } : {}),
     };
   }
 
@@ -2194,6 +3270,13 @@ export function mergeAutoFields(
         (kept as Record<string, unknown>)[key] = current[key];
       }
     });
+    // Always preserve explicit outcome sub-configs that are structural selections rather than text inferences
+    if (current.outcomePanelMessages) kept.outcomePanelMessages = current.outcomePanelMessages;
+    if (current.outcomeChangingAssetId) kept.outcomeChangingAssetId = current.outcomeChangingAssetId;
+    if (current.outcomeAppearanceMode) kept.outcomeAppearanceMode = current.outcomeAppearanceMode;
+    if (current.outcomeTargetStateId) kept.outcomeTargetStateId = current.outcomeTargetStateId;
+    if (current.outcomeBehaviorChange) kept.outcomeBehaviorChange = current.outcomeBehaviorChange;
+    if (current.outcomeSpawningChange) kept.outcomeSpawningChange = current.outcomeSpawningChange;
     return kept;
   }
 
@@ -2210,11 +3293,20 @@ export function mergeAutoFields(
   if (!manualSet.has('relatedBehavior') && inferred.relatedBehavior === undefined) {
     delete next.relatedBehavior;
   }
+  if (!manualSet.has('relatedBehaviors') && inferred.relatedBehaviors === undefined) {
+    delete next.relatedBehaviors;
+  }
+  if (!manualSet.has('challengeSpawning') && inferred.challengeSpawning === undefined) {
+    delete next.challengeSpawning;
+  }
   if (!manualSet.has('relatedParameters') && inferred.relatedParameters === undefined) {
     delete next.relatedParameters;
   }
   if (!manualSet.has('relatedProperties') && inferred.relatedProperties === undefined) {
     delete next.relatedProperties;
+  }
+  if (!manualSet.has('outcomeVisualEffects') && inferred.outcomeVisualEffects === undefined) {
+    delete next.outcomeVisualEffects;
   }
 
   return next;

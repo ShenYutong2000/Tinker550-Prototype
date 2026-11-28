@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyStageAssetVariant, cameraX, colliderBox, createLibraryPlacement, createPlacement, createScene, createStageAssetVariant, copyPlacements, overlaps, patchScenePlacement, placementBox, projectBoardScenes, resizeCollider, resizePlacement, resolveStageParameter, retainChallengeAnchors, rotatePlacement, rotateStagePoint } from './stageProject.ts';
-import { activateStageEvent, advanceOverlay, beginSceneRules, clickStageObject, getStageActionControls, isActive, revertStageObjectTrial, setStageEntityHidden, startScene, stageEditPose, stepScene, restoreSceneCheckpoint, syncRunScenes } from './sceneRuntime.ts';
-import { getOutcomeVisualEffects } from '../asset-library/effects/visualEffectsModel.ts';
+import { activateStageEvent, advanceOverlay, beginSceneRules, chooseStageNarrative, clickStageObject, confirmStageGroupRestart, getStageActionControls, isActive, pointStageObject, revertStageObjectTrial, setStageEntityHidden, startScene, stageEditPose, stepScene, restoreSceneCheckpoint, syncRunScenes } from './sceneRuntime.ts';
+import { createDefaultVisualEffect, evaluateDynamicEffects, getOutcomeVisualEffects } from '../asset-library/effects/visualEffectsModel.ts';
+import { stageAssetState } from './stageOutcomeRuntime.ts';
 import { emptyProject, parseProject } from '../projectStore.ts';
+import { toProjectData, toSavedProject } from '../projectStorage.ts';
 import { cloneGroupSubtree, propagateGroupDefinitionFrom } from '../design-board/studioModel.ts';
 import { cardPreviewBehavior, challengeMotion, challengeSpeed } from './cardPreviewMotion.ts';
 import { backgroundImageBox, editableBackground, rectangleBetween, resizeBackgroundImage, snapBackgroundBox } from './stageBackground.ts';
@@ -835,4 +837,180 @@ test('duplicated and linked groups each use their own shared condition hub ID', 
   assert.notEqual(syncedCopy[0].sharedConditionId, 'hub');
   assert.equal(syncedCopy[0].sharedConditionId, syncedCopy[1].sharedConditionId);
   assert.ok(syncedCopy.every(item => item.condition === 'Score >= 3'));
+});
+
+test('decimal and formula parameters feed simultaneous movement and firing, with capped spawn waves', () => {
+  const scene = createScene('Forest', 'Spawn');
+  const object = { ...createPlacement('challenge', 'Turret', 250, 110), nodeId: 'turret' };
+  scene.placements.push(object);
+  const card = node('turret', 'challenge', {
+    relatedBehaviors: [
+      { id: 'movement', mode: 'template', action: 'move and bounce', direction: 'right', parameters: [{ id: 'speed', name: 'Move speed', value: 1.25, valueMode: 'formula', formula: '1.25 + 1' }] },
+      { id: 'fire', mode: 'template', action: 'fire', direction: 'left', parameters: [{ id: 'interval', name: 'Fire interval', value: 0.5 }] },
+      { id: 'disabled', mode: 'template', action: 'roll', direction: 'down', enabled: false },
+    ],
+    challengeSpawning: { frequency: 'interval', intervalSec: 0.5, spawnCount: 3, maxAlive: 3 },
+  });
+  const graph = { nodes: [card], edges: [], scenes: [scene] };
+  const run = startScene(scene, []);
+  stepScene(run, graph, input, 0.5);
+  assert.equal(run.entities.filter(item => item.runtimeSource === 'spawn').length, 2);
+  assert.ok(run.entities.find(item => item.id === object.id).x > object.x);
+  assert.equal(run.projectiles.length, 1);
+  const clone = run.entities.find(item => item.runtimeSource === 'spawn');
+  syncRunScenes(run, [scene], [scene]);
+  assert.ok(run.entities.some(item => item.id === clone.id));
+  stepScene(run, graph, input, 0.5);
+  assert.equal(run.entities.filter(item => item.runtimeSource === 'spawn').length, 2);
+  assert.equal(scene.placements.length, 2);
+});
+
+test('a hovered asset can run a new Outcome that changes another stage asset state', () => {
+  const scene = createScene('Forest', 'Spawn');
+  const object = { ...createPlacement('challenge', 'Beacon', 210, 95), nodeId: 'beacon', assetId: 'beacon-sprite' };
+  scene.placements.push(object);
+  const card = node('beacon', 'challenge', { relatedBehaviors: [] });
+  const outcome = { ...node('change', 'outcome', { outcomeChangingAssetId: 'beacon-sprite', outcomeAppearanceMode: 'state', outcomeTargetStateId: 'on' }),
+    promptInput: { mode: 'template', outcomeCategory: 'changing', outcomeChangingKind: 'appearance' } };
+  const graph = { nodes: [card, outcome], scenes: [scene], edges: [edge('hover', card.id, outcome.id, 'is_hovered')] };
+  const run = startScene(scene, []);
+  pointStageObject(run, { x: 210, y: 95 });
+  stepScene(run, graph, input, .01);
+  stepScene(run, graph, input, .01);
+  assert.equal(run.assetChanges['beacon-sprite'].stateId, 'on');
+  assert.deepEqual(run.signals, [{ type: 'outcome', id: outcome.id }]);
+});
+
+test('a projectile hit reaches the Challenge outcome, flashes the spent wave and preserves other instances', () => {
+  const scene = createScene('Forest', 'Spawn');
+  const hero = scene.placements.find(item => item.id === scene.entrySpawnId);
+  hero.assetId = 'hero';
+  const base = { ...createPlacement('challenge', 'Spark', 145, 145), nodeId: 'challenge', assetId: 'spark' };
+  scene.placements.push(base);
+  const card = node('challenge', 'challenge', { relatedBehaviors: [], challengeSpawning: { frequency: 'interval', intervalSec: 2, spawnCount: 2, maxAlive: 3 } });
+  const action = node('fire', 'action');
+  const flash = createDefaultVisualEffect('flash');
+  const brightness = createDefaultVisualEffect('brightness');
+  const spark = { ...asset('spark', 'objects'), activeStateId: 'base', states: [{ id: 'base', visualEffects: [brightness] }] };
+  const hit = { ...node('flash', 'outcome', { outcomeChangingAssetId: spark.id, outcomeAppearanceMode: 'effects', outcomeVisualEffects: [flash] }),
+    promptInput: { mode: 'template', outcomeCategory: 'changing', outcomeChangingKind: 'appearance' } };
+  const graph = { nodes: [card, action, hit], scenes: [scene], assets: [spark], edges: [edge('hit', card.id, hit.id, 'hits')] };
+  const run = startScene(scene, []);
+  beginSceneRules(run, scene, graph);
+  const sibling = run.entities.find(item => item.spawnOwner === base.id);
+  assert.ok(sibling);
+  run.waves.push({ x: base.x, y: base.y, vx: 270, vy: 0, actionId: action.id, ownerId: base.id });
+  stepScene(run, graph, input, .01);
+  assert.equal(run.entities.find(item => item.id === base.id).collected, true);
+  assert.equal(sibling.collected, undefined);
+  assert.deepEqual(run.entityAppearance[base.id].effects, [flash]);
+  assert.equal(run.entityAppearance[sibling.id], undefined);
+  assert.deepEqual(stageAssetState(spark, run.entityAppearance[base.id]).visualEffects, [brightness, flash]);
+  assert.equal(run.impactVisuals[0].item.id, base.id);
+  assert.equal(run.impactVisuals[0].at, run.time);
+  const film = stageAssetState(spark, run.entityAppearance[base.id]).visualEffects;
+  assert.equal(evaluateDynamicEffects(film, 5, false).opacityMul, 1);
+  stepScene(run, graph, input, .86);
+  assert.equal(run.impactVisuals.length, 0);
+});
+
+test('an unconditional Outcome runs once for each spawned wave instance', () => {
+  const scene = createScene('Meadow', 'Spawn');
+  const object = { ...createPlacement('challenge', 'Spark', 200, 120), nodeId: 'challenge' };
+  scene.placements.push(object);
+  const card = node('challenge', 'challenge', { relatedBehaviors: [], challengeSpawning: { frequency: 'interval', intervalSec: .5, spawnCount: 1, maxAlive: 2 } });
+  const result = { ...node('result', 'outcome', { relatedProperties: [{ id: 'r', variableId: 'score', op: 'formula', formula: 'Score + 1' }] }),
+    promptInput: { mode: 'template', outcomeCategory: 'property' } };
+  const score = { variable: { id: 'score', name: 'Score', type: 'number', initialValue: 0 }, scope: 'global', fullKey: 'Score', playValue: 0, isDirty: false };
+  const graph = { nodes: [card, result], scenes: [scene], edges: [{ id: 'unconditional', fromId: card.id, toId: result.id }] };
+  const run = startScene(scene, [score]);
+  beginSceneRules(run, scene, graph);
+  stepScene(run, graph, input, .01);
+  assert.deepEqual(run.propertyChanges.score, { before: 0, after: 1 });
+  stepScene(run, graph, input, .5);
+  assert.deepEqual(run.propertyChanges.score, { before: 1, after: 2 });
+  stepScene(run, graph, input, .5);
+  assert.equal(run.signals.filter(signal => signal.type === 'outcome').length, 2);
+});
+
+test('dialogue choices follow only their mapped Action and add its UI panel to the shared run', () => {
+  const scene = createScene('Story', 'Spawn');
+  const opening = { ...node('story', 'narration', { narrativeChoices: { enabled: true, items: [
+    { id: 'left', code: '1-A', text: 'Enter the forest' }, { id: 'right', code: '1-B', text: 'Walk away' },
+  ] } }), note: 'Which way?' };
+  const left = node('go-left', 'action', { actionCategory: 'dialogue-choice', actionDialogueChoice: { choiceId: 'left', interaction: 'press' },
+    actionControl: { device: 'keyboard', input: 'E', interactionType: 'release' } });
+  const right = node('go-right', 'action', { actionCategory: 'dialogue-choice', actionDialogueChoice: { choiceId: 'right', interaction: 'click' } });
+  const outcome = { ...node('show-panel', 'outcome', { outcomePanelMessages: { panel: 'Welcome!' } }), assetIds: ['panel'], promptInput: { mode: 'template', outcomeCategory: 'adding' } };
+  const graph = { nodes: [opening, left, right, outcome], assets: [asset('panel', 'interface')], scenes: [scene], edges: [
+    { id: 'select-left', fromId: opening.id, toId: left.id, edgeType: 'flow' },
+    { id: 'select-right', fromId: opening.id, toId: right.id, edgeType: 'flow' },
+    { id: 'open-panel', fromId: left.id, toId: outcome.id, edgeType: 'flow' },
+  ] };
+  const run = startScene(scene, []);
+  beginSceneRules(run, scene, graph);
+  assert.equal(run.overlayId, opening.id);
+  advanceOverlay(run, graph);
+  assert.equal(run.overlayId, opening.id);
+  assert.equal(chooseStageNarrative(run, graph, 'left'), false);
+  assert.equal(chooseStageNarrative(run, graph, 'left', 'e'), false);
+  assert.equal(chooseStageNarrative(run, graph, 'left', 'e', 'release'), true);
+  assert.equal(run.entities.find(item => item.kind === 'hud').runtimeText, 'Welcome!');
+  assert.deepEqual(run.signals.map(signal => signal.id), [left.id, outcome.id]);
+});
+
+test('timer endings trigger group handoff and next group receives the chosen property only', () => {
+  const scene = { ...createScene('Long map', 'Spawn'), entryGroupId: 'bridge' };
+  const bridge = node('bridge', 'group');
+  const castle = node('castle', 'group');
+  const end = { ...node('end', 'flow-control', { flowControl: { mode: 'end-group', passedVariableIds: ['passed'] } }), parentId: bridge.id };
+  const scoped = (id, name, groupId, initialValue, playValue, extra = {}) => ({ variable: { id, name, type: 'number', initialValue, ...extra }, scope: 'group', groupId, fullKey: groupId + '.' + name, playValue, isDirty: true });
+  const graph = { nodes: [bridge, end, castle], edges: [edge('timer-end', bridge.id, end.id, 'time_up'),
+    { id: 'castle-next', fromId: bridge.id, toId: castle.id, edgeType: 'flow' }], scenes: [scene] };
+  const run = startScene(scene, [scoped('passed', 'Coins', bridge.id, 0, 6), scoped('discarded', 'Lives', bridge.id, 1, 2),
+    scoped('received', 'Coins', castle.id, 0, 0), scoped('clock', 'Clock', bridge.id, 0, 0, { type: 'timer', timerDirection: 'up', timerUnit: 'minutes', hasTimerEnding: true, timerEndingValue: .01 })]);
+  beginSceneRules(run, scene, graph);
+  stepScene(run, graph, input, .3);
+  assert.equal(run.timers.clock.raw, .005);
+  assert.equal(run.groupId, bridge.id);
+  stepScene(run, graph, input, .3);
+  assert.equal(run.groupId, castle.id);
+  assert.equal(run.variables.find(entry => entry.variable.id === 'received').playValue, 6);
+  assert.equal(run.variables.find(entry => entry.variable.id === 'discarded').playValue, 1);
+});
+
+test('group restart waits for confirmation and restores only the group gameplay state', () => {
+  const scene = { ...createScene('Long map', 'Spawn'), entryGroupId: 'bridge' };
+  const group = node('bridge', 'group');
+  const card = { ...node('obstacle', 'challenge'), parentId: group.id };
+  const object = { ...createPlacement('challenge', 'Bridge obstacle', 210, 95), nodeId: card.id };
+  scene.placements.push(object);
+  const restart = { ...node('restart', 'flow-control', { flowControl: { mode: 'restart-group', restartResetScope: 'group-entry' } }), parentId: group.id };
+  const resetEdge = edge('reset', group.id, restart.id, 'is_clicked');
+  const graph = { nodes: [group, card, restart], scenes: [scene], edges: [resetEdge] };
+  const variable = { variable: { id: 'hp', name: 'HP', type: 'number', initialValue: 5 }, scope: 'group', groupId: group.id, fullKey: 'bridge.HP', playValue: 3, isDirty: true };
+  const run = startScene(scene, [variable]);
+  beginSceneRules(run, scene, graph);
+  run.variables[0].playValue = 0;
+  run.score = 7;
+  clickStageObject(run, graph, object.x, object.y);
+  assert.equal(run.restartGroup?.groupId, group.id);
+  confirmStageGroupRestart(run, graph);
+  assert.equal(run.variables[0].playValue, 3);
+  assert.equal(run.score, 7);
+  assert.equal(run.restartGroup, undefined);
+});
+
+test('the teammate save adapter preserves timers, Flow Control, media and existing Canvas layers through export', () => {
+  const scene = createScene('Wide map', 'Spawn');
+  scene.background = { mode: 'free', color: '#abcdef', elements: [{ kind: 'color', id: 'paint', color: '#123456', x: 0, y: 0, width: 90, height: 100 }] };
+  const team = { id: 'old', updatedAt: 1, name: 'Teammate', nodes: [node('finish', 'flow-control', { flowControl: { mode: 'end-game' } })], edges: [],
+    assetItems: [], assetFolders: [], globalVariables: [{ id: 'clock', name: 'Clock', type: 'timer', initialValue: 20 }], mediaAssets: [{ id: 'image' }], gameFeeling: 'Curiosity' };
+  const opened = toSavedProject(parseProject(JSON.stringify(team)));
+  const combined = parseProject(JSON.stringify(toProjectData({ ...opened, scenes: [scene] })));
+  assert.deepEqual(combined.nodes, team.nodes);
+  assert.deepEqual(combined.variables, team.globalVariables);
+  assert.deepEqual(combined.mediaAssets, team.mediaAssets);
+  assert.equal(combined.gameFeeling, team.gameFeeling);
+  assert.deepEqual(combined.scenes[0].background, scene.background);
 });

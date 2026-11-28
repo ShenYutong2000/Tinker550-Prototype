@@ -29,6 +29,7 @@ interface VisualEffectsEditorProps {
   unlockedEffects: VisualEffectType[];
   onChange: (next: VisualEffectItem[]) => void;
   onTriggerDynamicPreview: () => void;
+  compact?: boolean;
 }
 
 const EFFECT_COLOR_SWATCHES = [
@@ -142,6 +143,7 @@ export function VisualEffectsEditor({
   unlockedEffects,
   onChange,
   onTriggerDynamicPreview,
+  compact = false,
 }: VisualEffectsEditorProps) {
   const assetsCopy = COPY[lang].studio.assets;
   const t = assetsCopy.editor.effects;
@@ -767,56 +769,102 @@ export function VisualEffectsEditor({
   };
 
   return (
-    <div className="pt-2.5 border-t border-[#E2E8F0] space-y-2">
-      {/* Header Row: Visual Effects + Reset + "+ Add Effect" */}
+    <div className={compact ? 'space-y-2' : 'pt-2.5 border-t border-[#E2E8F0] space-y-2'}>
+      {/* Header Row */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <Wand2 className="w-3.5 h-3.5 text-[#14244B] shrink-0" aria-hidden="true" />
-          <span className="text-xs font-semibold text-[#14244B] truncate">
-            {t.sectionTitle}
-          </span>
-          {effects.length > 0 && (
-            <span className="text-[11px] font-mono tabular-nums text-[#64748B] shrink-0">
-              · {effects.length}
+        {!compact && (
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Wand2 className="w-3.5 h-3.5 text-[#14244B] shrink-0" aria-hidden="true" />
+            <span className="text-xs font-semibold text-[#14244B] truncate">
+              {t.sectionTitle}
             </span>
-          )}
-        </div>
+            {effects.length > 0 && (
+              <span className="text-[11px] font-mono tabular-nums text-[#64748B] shrink-0">
+                · {effects.length}
+              </span>
+            )}
+          </div>
+        )}
 
-        <div className="relative flex items-center gap-1.5 shrink-0" ref={pickerContainerRef}>
-          {effects.length > 0 && (
-            <button
-              type="button"
-              onClick={() => onChange([])}
-              title={t.resetAll}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-[#64748B] hover:text-[#14244B] hover:bg-[#F1F5F9] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <RotateCcw className="w-3 h-3 shrink-0" aria-hidden="true" />
-              <span>{t.resetAll}</span>
-            </button>
-          )}
+        <div
+          className={`relative flex items-center gap-1.5 ${
+            compact ? 'w-full' : 'shrink-0'
+          }`}
+          ref={pickerContainerRef}
+        >
+          {compact ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setPickerOpen((open) => !open)}
+                aria-expanded={pickerOpen}
+                className={`flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors whitespace-nowrap cursor-pointer ${
+                  pickerOpen
+                    ? 'bg-[#14244B] text-white border-[#14244B]'
+                    : 'bg-white text-[#14244B] border-[#CBD5E1] hover:border-[#94A3B8]'
+                }`}
+              >
+                <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{t.addBtn}</span>
+              </button>
 
-          <button
-            type="button"
-            onClick={() => setPickerOpen((open) => !open)}
-            aria-expanded={pickerOpen}
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              pickerOpen
-                ? 'bg-[#14244B] text-white border-[#14244B]'
-                : 'bg-white text-[#14244B] border-[#CBD5E1] hover:border-[#14244B]'
-            }`}
-          >
-            <Plus className="w-3 h-3 shrink-0" aria-hidden="true" />
-            <span>{t.addBtn}</span>
-          </button>
+              <button
+                type="button"
+                disabled={effects.length === 0}
+                onClick={() => onChange([])}
+                title={t.resetAll}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                  effects.length > 0
+                    ? 'bg-white text-[#64748B] border-[#E2E8F0] hover:text-[#14244B] hover:border-[#CBD5E1] cursor-pointer'
+                    : 'bg-[#F8FAFC] text-[#94A3B8] border-[#E2E8F0] cursor-not-allowed'
+                }`}
+              >
+                <RotateCcw className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span>{t.resetAll}</span>
+              </button>
+            </>
+          ) : (
+            <>
+              {effects.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onChange([])}
+                  title={t.resetAll}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-[#64748B] hover:text-[#14244B] hover:bg-[#F1F5F9] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>{t.resetAll}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setPickerOpen((open) => !open)}
+                aria-expanded={pickerOpen}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  pickerOpen
+                    ? 'bg-[#14244B] text-white border-[#14244B]'
+                    : 'bg-white text-[#14244B] border-[#CBD5E1] hover:border-[#14244B]'
+                }`}
+              >
+                <Plus className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span>{t.addBtn}</span>
+              </button>
+            </>
+          )}
 
           {/* Searchable 5-Category Additive Picker Popover */}
           {pickerOpen && (
-            <div className="absolute right-0 top-full mt-1.5 z-40 w-64 rounded-xl bg-white border border-[#E2E8F0] shadow-[0_12px_28px_rgba(15,23,42,0.14)] overflow-hidden">
+            <div
+              className={`absolute top-full mt-1.5 z-[60] rounded-xl bg-white border border-[#CBD5E1] shadow-[0_12px_28px_rgba(15,23,42,0.14)] overflow-hidden ${
+                compact ? 'left-0 right-0' : 'right-0 w-64'
+              }`}
+            >
               {/* Search Bar */}
-              <div className="p-2 border-b border-[#E2E8F0] bg-[#F8FAFC]">
+              <div className="p-1.5 border-b border-[#F1F5F9]">
                 <div className="relative flex items-center">
                   <Search
-                    className="w-3.5 h-3.5 text-[#94A3B8] absolute left-2 pointer-events-none"
+                    className="w-3 h-3 text-[#94A3B8] absolute left-2 pointer-events-none"
                     aria-hidden="true"
                   />
                   <input
@@ -826,7 +874,7 @@ export function VisualEffectsEditor({
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder={t.searchPlaceholder}
                     aria-label={t.searchPlaceholder}
-                    className="w-full pl-7 pr-6 py-1.5 text-xs text-[#14244B] bg-white border border-[#CBD5E1] rounded-lg focus:outline-none focus:border-[#4E9AE3]"
+                    className="w-full pl-6 pr-6 py-1 text-[11px] text-[#14244B] bg-[#F8FAFC] border border-[#E2E8F0] rounded-md focus:outline-none focus:bg-white focus:border-[#4E9AE3]"
                   />
                   {searchQuery && (
                     <button
@@ -844,15 +892,15 @@ export function VisualEffectsEditor({
               </div>
 
               {/* Filtered Category List */}
-              <div className="max-h-64 overflow-y-auto p-1.5 space-y-1">
+              <div className="max-h-64 overflow-y-auto p-1 space-y-0.5">
                 {filteredGroups.length === 0 ? (
-                  <div className="px-2 py-5 text-center text-xs text-[#94A3B8]">
+                  <div className="px-2 py-5 text-center text-[11px] text-[#94A3B8]">
                     {t.noMatch}
                   </div>
                 ) : (
                   filteredGroups.map((group) => (
-                    <div key={group.categoryId}>
-                      <div className="px-2 pt-1.5 pb-0.5 text-[11px] font-normal text-[#64748B]">
+                    <div key={group.categoryId} className="mb-1 last:mb-0 space-y-0.5">
+                      <div className="px-2 pt-1 pb-0.5 text-[10px] font-medium text-[#64748B]">
                         {categoryLabel(group.categoryId)}
                       </div>
                       <div className="space-y-0.5">
@@ -865,7 +913,7 @@ export function VisualEffectsEditor({
                               <div
                                 key={type}
                                 aria-disabled="true"
-                                className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs text-[#94A3B8] cursor-not-allowed select-none"
+                                className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-[11px] text-[#94A3B8] cursor-not-allowed select-none"
                               >
                                 <span className="truncate">{effectLabel(type)}</span>
                                 <Lock
@@ -881,7 +929,9 @@ export function VisualEffectsEditor({
                               key={type}
                               type="button"
                               onClick={() => handleAddOrFocusEffect(type)}
-                              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs text-[#14244B] hover:bg-[#F1F5F9] transition-colors text-left cursor-pointer"
+                              className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-[11px] text-[#14244B] transition-colors text-left cursor-pointer ${
+                                alreadyAdded ? 'bg-[#F0F7FF]' : 'hover:bg-[#F8FAFC]'
+                              }`}
                             >
                               <span
                                 className={alreadyAdded ? 'font-semibold' : 'font-medium'}
@@ -890,7 +940,7 @@ export function VisualEffectsEditor({
                               </span>
                               {alreadyAdded && (
                                 <Check
-                                  className="w-3.5 h-3.5 text-[#4E9AE3] shrink-0"
+                                  className="w-3.5 h-3.5 text-[#2563EB] shrink-0"
                                   aria-hidden="true"
                                 />
                               )}

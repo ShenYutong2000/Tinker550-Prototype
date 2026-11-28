@@ -12,6 +12,7 @@ export type StageSceneUpdate = (scenes: Scene[]) => Scene[];
 export type StageHistoryAction =
   | { type: 'edit'; update: StageSceneUpdate; sceneId: string; group?: symbol }
   | { type: 'retain-anchors'; projected: Scene[] }
+  | { type: 'load'; scenes: Scene[] }
   | { type: 'undo' }
   | { type: 'redo' };
 
@@ -23,6 +24,8 @@ export function createStageHistory(scenes: Scene[]): StageHistory {
 
 export function stageHistoryReducer(history: StageHistory, action: StageHistoryAction): StageHistory {
   switch (action.type) {
+    case 'load':
+      return createStageHistory(action.scenes);
     case 'edit': {
       const scenes = action.update(history.scenes);
       if (scenes.length === history.scenes.length && scenes.every((scene, index) => scene === history.scenes[index])) return history;

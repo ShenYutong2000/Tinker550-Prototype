@@ -1,6 +1,7 @@
+import type { AssetItem } from '../asset-library/assetLibraryModel';
 import type { BoardEdge, BoardNode, ChallengePattern } from '../design-board/studioModel';
 import { resolveChallengeConfig, resolveChallengeTimeLimitSec, type ChallengeDirection } from './boardPlayEngine';
-import type { Placement, Point, Scene } from './stageProject';
+import { getStageParameters, resolveStageParameter, type Placement, type Point, type Scene } from './stageProject';
 
 type Behavior = ReturnType<typeof resolveChallengeConfig>;
 const configs = new WeakMap<BoardNode, Behavior>();
@@ -14,11 +15,11 @@ export function cardPreviewBehavior(card: BoardNode): Behavior {
   return behavior;
 }
 
-export function challengeSpeed(placement: Placement, card: BoardNode, behavior: Behavior) {
-  const parameter = card.fields.relatedParameters?.find(item => /speed|速度/i.test(item.name));
-  const override = parameter?.exposeOnStage ? placement.parameters?.[parameter.id] : undefined;
-  return override !== undefined && override > 0
-    ? Math.max(0.35, Math.min(2.6, override / 3))
+export function challengeSpeed(placement: Placement, card: BoardNode, behavior: Behavior, asset?: AssetItem) {
+  const parameter = getStageParameters(card.fields).find(item => item.exposeOnStage && /speed|速度/i.test(item.name) && !/projectile|bullet|发射|弹幕/i.test(item.name));
+  const resolved = parameter && resolveStageParameter(parameter, placement, asset);
+  return resolved && resolved.source !== 'rule' && resolved.value > 0
+    ? Math.max(0.35, Math.min(2.6, resolved.value / 3))
     : behavior.speedMultiplier;
 }
 
@@ -57,9 +58,10 @@ export function challengeMotion(
   anchor: Point, behavior: Behavior, speed: number,
   scene: Pick<Scene, 'width' | 'height'>, age: number, preview = false,
 ): Point & { spin: -1 | 0 | 1 } {
-  const { direction, rotates, visual, bounces, pattern } = behavior;
+  const { direction, rotates, visual, bounces, pattern, bounceHeight, flyHeight, gravityMultiplier } = behavior;
   const canRoll = rotates || (visual === 'rock' && ['left', 'right', 'patrol'].includes(direction));
-  const bounce = bounces && direction !== 'up' && direction !== 'down' ? cardPreviewBounce(age, speed, preview) : 0;
+  const bounce = bounces && direction !== 'up' && direction !== 'down' ? cardPreviewBounce(age, speed, preview) * (bounceHeight / 42) : 0;
+  const altitude = direction === 'up' || direction === 'down' ? 0 : flyHeight;
 
   // Use the original preview's behavior and play speeds around each placed instance.
   const vertical = direction === 'down' || direction === 'up';
@@ -67,10 +69,11 @@ export function challengeMotion(
   const min = 15;
   const max = vertical ? scene.height - 28 - 15 : scene.width - 15;
   const origin = vertical ? anchor.y : anchor.x;
-  if (direction === 'static') return { x: anchor.x, y: anchor.y - bounce, spin: rotates ? 1 : 0 };
+  if (direction === 'static') return { x: anchor.x, y: anchor.y - altitude - bounce, spin: rotates ? 1 : 0 };
   const start = Math.min(max, Math.max(min, origin));
-  const rate = cardPreviewTravelSpeed(direction, pattern, speed);
-  const travel = (distance: number) => !distance ? 0 : preview ? cardPreviewCycle(age, speed) * distance : (age * rate) % distance;
+  const verticalSpeed = vertical ? speed * Math.sqrt(gravityMultiplier) : speed;
+  const rate = cardPreviewTravelSpeed(direction, pattern, verticalSpeed);
+  const travel = (distance: number) => !distance ? 0 : preview ? cardPreviewCycle(age, verticalSpeed) * distance : (age * rate) % distance;
   if (vertical) {
     const distance = Math.min(preview ? forward ? 152 : 150 : 145, max - min);
     const top = Math.min(max - distance, Math.max(min, start - distance / 2));
@@ -99,7 +102,7 @@ export function challengeMotion(
   }
   return {
     x: position + origin - start,
-    y: anchor.y - bounce,
+    y: anchor.y - altitude - bounce,
     spin: canRoll ? sign : 0,
   };
 }

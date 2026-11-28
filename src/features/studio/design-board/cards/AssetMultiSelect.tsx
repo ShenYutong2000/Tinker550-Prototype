@@ -1,18 +1,27 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Plus, Search, X } from 'lucide-react';
+import { Check, ChevronDown, Pencil, Plus, Search, X } from 'lucide-react';
 import {
-  FIXED_ASSET_CATEGORIES,
   type AssetCategoryId,
   type AssetItem,
 } from '../../asset-library/assetLibraryModel';
 import { COPY, type Language } from '../../../../shared/i18n';
+import { AssetThumbnail } from '../../asset-library/AssetThumbnail';
+import { CardDropdownPortal } from './CardDropdownPortal';
+import {
+  CategoryCreateAssetRow,
+  getAssetItemSubtitle,
+} from './CategoryCreateAssetRow';
 
 interface AssetMultiSelectProps {
   lang: Language;
   assetItems: AssetItem[];
   selectedIds: string[];
   preferredCategories?: AssetCategoryId[];
+  allowedCategories?: AssetCategoryId[];
+  triggerLabel?: string;
   onChange: (nextIds: string[]) => void;
+  onCreateAsset?: (categoryId: AssetCategoryId, folderId?: string | null) => AssetItem | void;
+  onOpenAssetEditor?: (assetId: string) => void;
 }
 
 const ALL_CATEGORIES: AssetCategoryId[] = [
@@ -28,24 +37,19 @@ export function AssetMultiSelect({
   assetItems,
   selectedIds,
   preferredCategories,
+  allowedCategories,
+  triggerLabel,
   onChange,
+  onCreateAsset,
+  onOpenAssetEditor,
 }: AssetMultiSelectProps) {
   const b = COPY[lang].studio.board;
+  const isZh = lang === 'zh';
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    return () => window.removeEventListener('pointerdown', onPointerDown, true);
-  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -71,13 +75,17 @@ export function AssetMultiSelect({
   };
 
   const orderedCategories = useMemo(() => {
-    if (!preferredCategories || preferredCategories.length === 0) return ALL_CATEGORIES;
+    const base =
+      allowedCategories && allowedCategories.length > 0
+        ? ALL_CATEGORIES.filter((c) => allowedCategories.includes(c))
+        : ALL_CATEGORIES;
+    if (!preferredCategories || preferredCategories.length === 0) return base;
     const prefSet = new Set(preferredCategories);
     return [
-      ...preferredCategories,
-      ...ALL_CATEGORIES.filter((c) => !prefSet.has(c)),
+      ...preferredCategories.filter((c) => base.includes(c)),
+      ...base.filter((c) => !prefSet.has(c)),
     ];
-  }, [preferredCategories]);
+  }, [allowedCategories, preferredCategories]);
 
   const selectedAssets = useMemo(
     () =>
@@ -100,8 +108,8 @@ export function AssetMultiSelect({
         });
         return { categoryId: cat, label: catName, items };
       })
-      .filter((g) => g.items.length > 0);
-  }, [assetItems, orderedCategories, query, lang]);
+      .filter((g) => g.items.length > 0 || (Boolean(onCreateAsset) && !q));
+  }, [assetItems, orderedCategories, query, lang, onCreateAsset]);
 
   const toggleAsset = (id: string) => {
     if (selectedIds.includes(id)) {
@@ -111,29 +119,15 @@ export function AssetMultiSelect({
     }
   };
 
-  const renderThumb = (asset: AssetItem) => {
-    const activeState =
-      asset.states.find((s) => s.id === asset.activeStateId) ?? asset.states[0];
-    if (activeState?.mediaUrl && activeState.mediaKind !== 'video') {
-      return (
-        <img
-          src={activeState.mediaUrl}
-          alt={asset.name}
-          referrerPolicy="no-referrer"
-          className="w-4 h-4 rounded object-contain bg-white border border-[#E2E8F0] shrink-0"
-        />
-      );
+  const handleCreateInCategory = (cat: AssetCategoryId, folderId?: string) => {
+    const created = onCreateAsset?.(cat, folderId ?? null);
+    if (created && typeof created === 'object' && 'id' in created) {
+      const createdAsset = created as AssetItem;
+      onChange(Array.from(new Set([...selectedIds, createdAsset.id])));
+      onOpenAssetEditor?.(createdAsset.id);
     }
-    const categoryAccent =
-      FIXED_ASSET_CATEGORIES.find((c) => c.id === asset.categoryId)?.accentColor ??
-      '#CBD5E1';
-    return (
-      <span
-        aria-hidden="true"
-        className="w-3.5 h-3.5 rounded-sm border border-black/10 shrink-0"
-        style={{ backgroundColor: asset.typography?.textColor ?? categoryAccent }}
-      />
-    );
+    setOpen(false);
+    setQuery('');
   };
 
   return (
@@ -150,7 +144,7 @@ export function AssetMultiSelect({
               key={asset.id}
               className="inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 rounded-md bg-white border border-[#CBD5E1] text-[11px] font-medium text-[#14244B] max-w-full"
             >
-              {renderThumb(asset)}
+              <AssetThumbnail asset={asset} size="xs" />
               <span className="truncate max-w-[116px]">{asset.name}</span>
               <span className="text-[10px] font-normal text-[#94A3B8] shrink-0">
                 · {categoryLabel(asset.categoryId)}
@@ -170,6 +164,7 @@ export function AssetMultiSelect({
 
       {/* Picker Trigger */}
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
@@ -177,7 +172,7 @@ export function AssetMultiSelect({
       >
         <span className="inline-flex items-center gap-1.5 truncate">
           <Plus className="w-3 h-3 text-[#64748B] shrink-0" aria-hidden="true" />
-          <span className="truncate">{b.assetBindAdd}</span>
+          <span className="truncate">{triggerLabel ?? b.assetBindAdd}</span>
         </span>
         <ChevronDown
           className={`w-3.5 h-3.5 text-[#64748B] shrink-0 transition-transform ${
@@ -187,67 +182,98 @@ export function AssetMultiSelect({
         />
       </button>
 
-      {/* Searchable Categorized Dropdown */}
-      {open && (
-        <div className="absolute left-0 right-0 top-full mt-1 z-[60] bg-white rounded-xl border border-[#CBD5E1] shadow-[0_14px_34px_rgba(15,23,42,0.16)] overflow-hidden">
-          <div className="p-2 border-b border-[#F1F5F9]">
-            <div className="relative">
-              <Search
-                className="w-3.5 h-3.5 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                aria-hidden="true"
-              />
-              <input
-                ref={searchInputRef}
-                type="text"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={b.assetSearchPh}
-                className="w-full pl-7 pr-2.5 py-1.5 text-[11px] text-[#14244B] bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg focus:outline-none focus:bg-white focus:border-[#4E9AE3]"
-              />
-            </div>
+      {/* Searchable Categorized Dropdown (Viewport-Fixed Portal) */}
+      <CardDropdownPortal
+        open={open}
+        anchorRef={triggerRef}
+        minWidth={240}
+        estimatedHeight={260}
+        onClose={() => setOpen(false)}
+      >
+        <div className="p-2 border-b border-[#F1F5F9] shrink-0">
+          <div className="relative">
+            <Search
+              className="w-3.5 h-3.5 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={b.assetSearchPh}
+              className="w-full pl-7 pr-2.5 py-1.5 text-[11px] text-[#14244B] bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg focus:outline-none focus:bg-white focus:border-[#4E9AE3]"
+            />
           </div>
+        </div>
 
-          <div className="max-h-48 overflow-y-auto py-1">
-            {groupedFiltered.length === 0 ? (
-              <div className="px-3 py-4 text-center text-[11px] text-[#94A3B8]">
-                {b.assetNoMatch}
-              </div>
-            ) : (
-              groupedFiltered.map((group) => (
-                <div key={group.categoryId} className="mb-1 last:mb-0">
-                  {/* Unbolded category header preserved during search */}
-                  <div className="px-2.5 pt-1.5 pb-1 text-[10px] font-normal text-[#64748B] select-none">
-                    {group.label}
-                  </div>
-                  {group.items.map((asset) => {
-                    const checked = selectedIds.includes(asset.id);
-                    return (
+        <div className="max-h-56 overflow-y-auto p-1 space-y-1">
+          {groupedFiltered.length === 0 ? (
+            <div className="px-3 py-4 text-center text-[11px] text-[#94A3B8]">
+              {b.assetNoMatch}
+            </div>
+          ) : (
+            groupedFiltered.map((group) => (
+              <div key={group.categoryId} className="space-y-0.5">
+                <div className="px-2 pt-1 pb-0.5 text-[10px] font-semibold text-[#64748B] select-none">
+                  {group.label}
+                </div>
+                {group.items.map((asset) => {
+                  const checked = selectedIds.includes(asset.id);
+                  return (
+                    <div
+                      key={asset.id}
+                      className={`flex items-center justify-between gap-1 px-1.5 py-1 rounded-lg transition-colors ${
+                        checked ? 'bg-[#F0F7FF]' : 'hover:bg-[#F8FAFC]'
+                      }`}
+                    >
                       <button
-                        key={asset.id}
                         type="button"
                         onClick={() => toggleAsset(asset.id)}
-                        className={`w-full px-2.5 py-1.5 text-left text-[11px] flex items-center justify-between gap-2 transition-colors cursor-pointer ${
-                          checked
-                            ? 'bg-[#EFF6FF] text-[#14244B] font-semibold'
-                            : 'text-[#334155] hover:bg-[#F8FAFC]'
-                        }`}
+                        className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer py-0.5 px-0.5"
                       >
-                        <span className="inline-flex items-center gap-2 min-w-0">
-                          {renderThumb(asset)}
-                          <span className="truncate">{asset.name}</span>
+                        <AssetThumbnail asset={asset} size="md" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-[11px] font-semibold text-[#14244B] truncate">
+                            {asset.name}
+                          </span>
+                          <span className="block text-[10px] text-[#64748B] truncate">
+                            {getAssetItemSubtitle(asset, lang)}
+                          </span>
                         </span>
                         {checked && (
                           <Check className="w-3.5 h-3.5 text-[#2563EB] shrink-0" aria-hidden="true" />
                         )}
                       </button>
-                    );
-                  })}
-                </div>
-              ))
-            )}
-          </div>
+                      {onOpenAssetEditor && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setOpen(false);
+                            onOpenAssetEditor(asset.id);
+                          }}
+                          title={isZh ? '编辑素材' : 'Edit asset'}
+                          className="w-6 h-6 rounded-md text-[#64748B] hover:text-[#14244B] hover:bg-white flex items-center justify-center shrink-0 cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {onCreateAsset && (
+                  <CategoryCreateAssetRow
+                    lang={lang}
+                    categoryId={group.categoryId}
+                    onCreate={handleCreateInCategory}
+                  />
+                )}
+              </div>
+            ))
+          )}
         </div>
-      )}
+      </CardDropdownPortal>
     </div>
   );
 }

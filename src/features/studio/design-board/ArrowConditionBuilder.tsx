@@ -16,7 +16,6 @@ import {
 import type { AssetCategoryId, AssetItem } from '../asset-library/assetLibraryModel';
 import {
   EVENT_CATALOG,
-  EVENT_GROUP_META,
   createConditionClauseId,
   evaluateCustomEventHint,
   formatConditionGroupSummary,
@@ -33,7 +32,6 @@ import {
   type EdgeConditionClause,
   type EdgeConditionGroup,
   type EventConditionClause,
-  type EventGroupId,
   type EventSpec,
   type PropertyConditionClause,
   type PropertyValueMode,
@@ -41,10 +39,12 @@ import {
 import { COPY, type Language } from '../../../shared/i18n';
 import {
   evaluateNumberFormula,
+  formatTimerUnitShort,
   type NumericFormulaSymbol,
   type ScopedStateVariable,
 } from '../properties/stateModel';
 import type { BoardEdge, BoardNode, EdgeType } from './studioModel';
+import { AssetThumbnail } from '../asset-library/AssetThumbnail';
 
 interface ArrowConditionBuilderProps {
   lang: Language;
@@ -67,17 +67,20 @@ interface ArrowConditionBuilderProps {
     options?: { scope?: 'single' | 'shared' },
   ) => void;
   onLinkSibling?: (donorEdgeId: string) => void;
+  onStartShareBranch?: () => void;
+  onOpenNewPropertyModal?: (onCreated?: (entry: ScopedStateVariable) => void) => void;
   onClear: () => void;
   onClose: () => void;
 }
 
 const NUMBER_FORMULA_OPS = ['+', '-', '*', '/', '(', ')'] as const;
-const EVENT_GROUP_ORDER: EventGroupId[] = [
-  'touch_interact',
-  'move_position',
-  'start_finish',
-  'change_progress',
-];
+
+function formatChoiceSubjectLabel(code: string, text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return code;
+  const short = trimmed.length > 16 ? `${trimmed.slice(0, 15)}…` : trimmed;
+  return `${code} · ${short}`;
+}
 
 function buildDefaultEventClause(
   fromNode: BoardNode | undefined,
@@ -85,6 +88,25 @@ function buildDefaultEventClause(
   assetItems: AssetItem[],
   lang: Language,
 ): EventConditionClause {
+  // If coming out of a Narration/Dialogue card with choices enabled, default directly to "Choice 1-A is clicked"!
+  if (
+    fromNode &&
+    (fromNode.kind === 'narration' || fromNode.kind === 'dialogue') &&
+    fromNode.fields.narrativeChoices?.enabled &&
+    fromNode.fields.narrativeChoices.items.length > 0
+  ) {
+    const firstChoice = fromNode.fields.narrativeChoices.items[0];
+    return {
+      id: createConditionClauseId(),
+      kind: 'event',
+      subjectAssetId: firstChoice.id,
+      subjectLabel: formatChoiceSubjectLabel(firstChoice.code, firstChoice.text),
+      subjectKind: 'asset',
+      eventId: 'is_clicked',
+      targetMode: 'none',
+    };
+  }
+
   const recommended = getRecommendedEventsForNode(fromNode, nodes);
   const defaultEvent = recommended[0] ?? getEventSpec('touches')!;
   const primaryAsset = getUpstreamPrimaryAsset(fromNode, assetItems);
@@ -94,6 +116,20 @@ function buildDefaultEventClause(
     assetItems.find((a) => allowedCats.includes(a.categoryId));
 
   const isTimerScene = defaultEvent.subjectRole === 'timer_scene';
+  let defaultTargetAsset: AssetItem | undefined;
+  if (defaultEvent.targetMode === 'required') {
+    const allowedTargetCats = getAllowedTargetCategories(defaultEvent.targetRole);
+    defaultTargetAsset =
+      assetItems.find(
+        (a) =>
+          allowedTargetCats.includes(a.categoryId) &&
+          a.id !== fallbackAsset?.id &&
+          a.categoryId !== fallbackAsset?.categoryId,
+      ) ??
+      assetItems.find(
+        (a) => allowedTargetCats.includes(a.categoryId) && a.id !== fallbackAsset?.id,
+      );
+  }
 
   return {
     id: createConditionClauseId(),
@@ -111,6 +147,9 @@ function buildDefaultEventClause(
     subjectKind: fallbackAsset ? 'asset' : isTimerScene ? 'scene' : 'custom',
     eventId: defaultEvent.id,
     targetMode: defaultEvent.targetMode,
+    targetId: defaultTargetAsset?.id,
+    targetLabel: defaultTargetAsset?.name,
+    targetKind: defaultTargetAsset ? 'asset' : undefined,
   };
 }
 
@@ -135,6 +174,20 @@ function buildDefaultPropertyClause(
   }
 
   const t = prioritized.variable.type;
+  const timerDefaultLiteral =
+    (prioritized.variable.timerDirection ?? 'down') === 'down'
+      ? String(
+          prioritized.variable.hasTimerEnding &&
+            typeof prioritized.variable.timerEndingValue === 'number'
+            ? prioritized.variable.timerEndingValue
+            : 0,
+        )
+      : String(
+          prioritized.variable.hasTimerEnding &&
+            typeof prioritized.variable.timerEndingValue === 'number'
+            ? prioritized.variable.timerEndingValue
+            : Number(prioritized.variable.initialValue) || 0,
+        );
   return {
     id: createConditionClauseId(),
     kind: 'property',
@@ -145,12 +198,15 @@ function buildDefaultPropertyClause(
     literalValue:
       t === 'number'
         ? String(Number(prioritized.variable.initialValue) || 0)
-        : t === 'choice'
-          ? prioritized.variable.options?.[0] ?? String(prioritized.variable.initialValue ?? '')
-          : t === 'text'
-            ? String(prioritized.variable.initialValue ?? '')
-            : '',
-    formulaExpression: t === 'number' ? prioritized.fullKey : undefined,
+        : t === 'timer'
+          ? timerDefaultLiteral
+          : t === 'choice'
+            ? prioritized.variable.options?.[0] ?? String(prioritized.variable.initialValue ?? '')
+            : t === 'text'
+              ? String(prioritized.variable.initialValue ?? '')
+              : '',
+    formulaExpression:
+      t === 'number' || t === 'timer' ? prioritized.fullKey : undefined,
   };
 }
 
@@ -270,6 +326,8 @@ interface InlineSubjectPickerProps {
   lang: Language;
   clause: EventConditionClause;
   spec: EventSpec | undefined;
+  fromNode?: BoardNode;
+  nodes?: BoardNode[];
   assetItems: AssetItem[];
   onChange: (patch: Partial<EventConditionClause>) => void;
 }
@@ -278,6 +336,8 @@ function InlineSubjectPicker({
   lang,
   clause,
   spec,
+  fromNode,
+  nodes = [],
   assetItems,
   onChange,
 }: InlineSubjectPickerProps) {
@@ -304,6 +364,7 @@ function InlineSubjectPicker({
       label: string;
       kind: 'asset' | 'scene';
       groupLabel: string;
+      asset?: AssetItem;
     }[] = [];
 
     const catLabel = (cat: AssetCategoryId) => {
@@ -327,6 +388,37 @@ function InlineSubjectPicker({
       }
     }
 
+    // Surface Narration / Dialogue choices (1-A, 1-B...) when event supports UI subjects (e.g. is_clicked)
+    if (role === 'char_item_ui') {
+      const choiceNodesOrdered = [
+        ...(fromNode ? [fromNode] : []),
+        ...nodes.filter((n) => !fromNode || n.id !== fromNode.id),
+      ];
+      for (const cn of choiceNodesOrdered) {
+        if (cn.kind !== 'narration' && cn.kind !== 'dialogue') continue;
+        const nChoices = cn.fields.narrativeChoices;
+        if (!nChoices?.enabled || nChoices.items.length === 0) continue;
+        for (const ch of nChoices.items) {
+          const lbl = formatChoiceSubjectLabel(ch.code, ch.text);
+          if (
+            q &&
+            !ch.code.toLowerCase().includes(q) &&
+            !ch.text.toLowerCase().includes(q) &&
+            !lbl.toLowerCase().includes(q)
+          ) {
+            continue;
+          }
+          list.push({
+            key: `choice:${ch.id}`,
+            id: ch.id,
+            label: lbl,
+            kind: 'asset',
+            groupLabel: lang === 'zh' ? '选项 Choices' : 'Choices',
+          });
+        }
+      }
+    }
+
     for (const a of assetItems) {
       if (!allowedCategories.includes(a.categoryId)) continue;
       if (q && !a.name.toLowerCase().includes(q)) continue;
@@ -336,19 +428,29 @@ function InlineSubjectPicker({
         label: a.name,
         kind: 'asset',
         groupLabel: catLabel(a.categoryId),
+        asset: a,
       });
     }
 
     return list;
-  }, [allowedCategories, assetItems, b, lang, query, role]);
+  }, [allowedCategories, assetItems, b, fromNode, lang, nodes, query, role]);
+
+  const selectedSubjectAsset = useMemo(
+    () =>
+      clause.subjectAssetId
+        ? assetItems.find((a) => a.id === clause.subjectAssetId)
+        : undefined,
+    [assetItems, clause.subjectAssetId],
+  );
 
   return (
     <div ref={rootRef} className="relative">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="h-7 px-2 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#0284C7] text-[11px] font-semibold text-[#14244B] inline-flex items-center gap-1 cursor-pointer max-w-[136px] whitespace-nowrap"
+        className="h-7 px-2 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#0284C7] text-[11px] font-semibold text-[#14244B] inline-flex items-center gap-1.5 cursor-pointer max-w-[152px] whitespace-nowrap"
       >
+        {selectedSubjectAsset && <AssetThumbnail asset={selectedSubjectAsset} size="xs" />}
         <span className="truncate">{clause.subjectLabel || ec.subjectPick}</span>
         <ChevronDown className="w-3 h-3 text-[#64748B] shrink-0" aria-hidden="true" />
       </button>
@@ -406,7 +508,10 @@ function InlineSubjectPicker({
                     : 'text-[#334155] hover:bg-[#F8FAFC]'
                 }`}
               >
-                <span className="truncate">{item.label}</span>
+                <span className="inline-flex items-center gap-2 min-w-0">
+                  {item.asset && <AssetThumbnail asset={item.asset} size="md" />}
+                  <span className="truncate">{item.label}</span>
+                </span>
                 <span className="text-[10px] text-[#94A3B8] shrink-0">{item.groupLabel}</span>
               </button>
             );
@@ -460,12 +565,16 @@ function InlineEventPicker({
   const ec = COPY[lang].studio.board.edgeCond;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [hoveredSpec, setHoveredSpec] = useState<EventSpec | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (open) requestAnimationFrame(() => inputRef.current?.focus());
-    else setQuery('');
+    else {
+      setQuery('');
+      setHoveredSpec(null);
+    }
   }, [open]);
 
   const currentSpec = clause.eventId === 'custom' ? null : getEventSpec(clause.eventId);
@@ -488,27 +597,23 @@ function InlineEventPicker({
     [lang, query],
   );
 
-  const groupedEvents = useMemo(() => {
+  const filteredEvents = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return EVENT_GROUP_ORDER.map((groupId) => {
-      const items = EVENT_CATALOG.filter((spec) => {
-        if (spec.group !== groupId) return false;
-        if (!q) return true;
-        return (
-          spec.labelEn.toLowerCase().includes(q) ||
-          spec.labelZh.toLowerCase().includes(q) ||
-          spec.verbEn.toLowerCase().includes(q) ||
-          spec.verbZh.toLowerCase().includes(q) ||
-          spec.keywords.some((k) => k.toLowerCase().includes(q))
-        );
-      });
-      return {
-        groupId,
-        label: lang === 'zh' ? EVENT_GROUP_META[groupId].labelZh : EVENT_GROUP_META[groupId].labelEn,
-        items,
-      };
-    }).filter((g) => g.items.length > 0);
-  }, [lang, query]);
+    return EVENT_CATALOG.filter((spec) => {
+      if (!q) return true;
+      return (
+        spec.labelEn.toLowerCase().includes(q) ||
+        spec.labelZh.toLowerCase().includes(q) ||
+        spec.verbEn.toLowerCase().includes(q) ||
+        spec.verbZh.toLowerCase().includes(q) ||
+        spec.descEn.toLowerCase().includes(q) ||
+        spec.descZh.toLowerCase().includes(q) ||
+        spec.keywords.some((k) => k.toLowerCase().includes(q))
+      );
+    });
+  }, [query]);
+
+  const activePreviewSpec = hoveredSpec ?? currentSpec ?? filteredEvents[0] ?? null;
 
   const trimmedQuery = query.trim();
 
@@ -527,8 +632,8 @@ function InlineEventPicker({
       <FloatingDropdownPortal
         open={open}
         anchorRef={rootRef}
-        width={316}
-        estimatedHeight={360}
+        width={332}
+        estimatedHeight={410}
         onClose={() => setOpen(false)}
       >
         <div className="p-2 border-b border-[#F1F5F9] space-y-1.5 shrink-0">
@@ -579,6 +684,8 @@ function InlineEventPicker({
                     <button
                       key={`rec-${spec.id}`}
                       type="button"
+                      onMouseEnter={() => setHoveredSpec(spec)}
+                      onFocus={() => setHoveredSpec(spec)}
                       onClick={() => {
                         onSelectEvent(spec);
                         setOpen(false);
@@ -592,12 +699,12 @@ function InlineEventPicker({
                       <span className="truncate">
                         {lang === 'zh' ? spec.labelZh : spec.labelEn}
                       </span>
-                      <span className="text-[10px] font-mono text-[#64748B] shrink-0">
+                      <span className="text-[9.5px] font-mono text-[#64748B] shrink-0">
                         {spec.targetMode === 'optional'
-                          ? '○'
+                          ? 'A (→ B)'
                           : spec.targetMode === 'none'
-                            ? '—'
-                            : '●'}
+                            ? 'A'
+                            : 'A → B'}
                       </span>
                     </button>
                   );
@@ -606,45 +713,42 @@ function InlineEventPicker({
             </div>
           )}
 
-          {/* Core 4 Categories (14 Engine-Backed Events) */}
-          {groupedEvents.map((grp) => (
-            <div key={grp.groupId}>
-              <div className="px-3 pb-0.5 text-[10px] font-semibold text-[#64748B]">
-                {grp.label}
-              </div>
-              <div className="px-1.5 space-y-0.5">
-                {grp.items.map((spec) => {
-                  const isSelected = currentEventId === spec.id;
-                  return (
-                    <button
-                      key={spec.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectEvent(spec);
-                        setOpen(false);
-                      }}
-                      className={`w-full px-2 py-1 rounded-md text-left text-[11px] flex items-center justify-between gap-2 cursor-pointer ${
-                        isSelected
-                          ? 'bg-[#EFF6FF] text-[#0369A1] font-semibold'
-                          : 'text-[#334155] hover:bg-[#F8FAFC]'
-                      }`}
-                    >
-                      <span className="truncate">
-                        {lang === 'zh' ? spec.labelZh : spec.labelEn}
-                      </span>
-                      <span className="text-[10px] font-mono text-[#94A3B8] shrink-0">
-                        {spec.targetMode === 'optional'
-                          ? '○'
-                          : spec.targetMode === 'none'
-                            ? '—'
-                            : '●'}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+          {/* Flat List of All 7 Core Events (No categories) */}
+          {filteredEvents.length > 0 && (
+            <div className="px-1.5 space-y-0.5">
+              {filteredEvents.map((spec) => {
+                const isSelected = currentEventId === spec.id;
+                return (
+                  <button
+                    key={spec.id}
+                    type="button"
+                    onMouseEnter={() => setHoveredSpec(spec)}
+                    onFocus={() => setHoveredSpec(spec)}
+                    onClick={() => {
+                      onSelectEvent(spec);
+                      setOpen(false);
+                    }}
+                    className={`w-full px-2 py-1.5 rounded-md text-left text-[11px] flex items-center justify-between gap-2 cursor-pointer ${
+                      isSelected
+                        ? 'bg-[#EFF6FF] text-[#0369A1] font-semibold'
+                        : 'text-[#334155] hover:bg-[#F8FAFC]'
+                    }`}
+                  >
+                    <span className="truncate">
+                      {lang === 'zh' ? spec.labelZh : spec.labelEn}
+                    </span>
+                    <span className="text-[9.5px] font-mono text-[#94A3B8] shrink-0">
+                      {spec.targetMode === 'optional'
+                        ? 'A (→ B)'
+                        : spec.targetMode === 'none'
+                          ? 'A'
+                          : 'A → B'}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
-          ))}
+          )}
 
           {/* Custom Event Option */}
           {trimmedQuery && (
@@ -662,6 +766,27 @@ function InlineEventPicker({
             </div>
           )}
         </div>
+
+        {/* Live Hover Explanation Footer (Always visible, never clipped) */}
+        {activePreviewSpec && (
+          <div className="px-3 py-2 bg-[#14244B] text-white border-t border-[#1E3468] shrink-0 space-y-0.5">
+            <div className="flex items-center justify-between gap-2 text-[10.5px] font-bold text-[#7DD3FC]">
+              <span className="truncate">
+                {lang === 'zh' ? activePreviewSpec.labelZh : activePreviewSpec.labelEn}
+              </span>
+              <span className="font-mono text-[9.5px] text-[#93C5FD] shrink-0">
+                {activePreviewSpec.targetMode === 'optional'
+                  ? 'A (→ B)'
+                  : activePreviewSpec.targetMode === 'none'
+                    ? 'A'
+                    : 'A → B'}
+              </span>
+            </div>
+            <p className="text-[11px] text-[#E2E8F0] leading-snug">
+              {lang === 'zh' ? activePreviewSpec.descZh : activePreviewSpec.descEn}
+            </p>
+          </div>
+        )}
       </FloatingDropdownPortal>
     </div>
   );
@@ -710,6 +835,7 @@ function InlineTargetPicker({
       label: string;
       kind: 'asset';
       groupLabel: string;
+      asset: AssetItem;
     }[] = [];
 
     const allowedCats = getAllowedTargetCategories(targetRole);
@@ -727,10 +853,19 @@ function InlineTargetPicker({
             : a.categoryId === 'objects'
               ? b.assetCatObjects
               : b.assetCatInterface,
+        asset: a,
       });
     }
     return list;
   }, [assetItems, b, query, spec, targetRole]);
+
+  const selectedTargetAsset = useMemo(
+    () =>
+      clause.targetId
+        ? assetItems.find((a) => a.id === clause.targetId)
+        : undefined,
+    [assetItems, clause.targetId],
+  );
 
   if (!spec || spec.targetMode === 'none') return null;
 
@@ -742,12 +877,15 @@ function InlineTargetPicker({
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          className={`h-7 px-2 rounded-lg text-[11px] inline-flex items-center gap-1 cursor-pointer max-w-[144px] whitespace-nowrap transition-colors ${
+          className={`h-7 px-2 rounded-lg text-[11px] inline-flex items-center gap-1.5 cursor-pointer max-w-[158px] whitespace-nowrap transition-colors ${
             isOptional && !hasTarget
               ? 'bg-[#F8FAFC] border border-dashed border-[#94A3B8] hover:border-[#0284C7] text-[#64748B] hover:text-[#0369A1] font-medium'
               : 'bg-white border border-[#CBD5E1] hover:border-[#0284C7] text-[#14244B] font-semibold'
           }`}
         >
+          {hasTarget && selectedTargetAsset && (
+            <AssetThumbnail asset={selectedTargetAsset} size="xs" />
+          )}
           <span className="truncate">
             {hasTarget
               ? clause.targetLabel
@@ -828,7 +966,10 @@ function InlineTargetPicker({
                       : 'text-[#334155] hover:bg-[#F8FAFC]'
                   }`}
                 >
-                  <span className="truncate">{item.label}</span>
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <AssetThumbnail asset={item.asset} size="md" />
+                    <span className="truncate">{item.label}</span>
+                  </span>
                   <span className="text-[10px] text-[#94A3B8] shrink-0">{item.groupLabel}</span>
                 </button>
               );
@@ -875,6 +1016,7 @@ interface InlinePropertyPickerProps {
   filterType?: ScopedStateVariable['variable']['type'];
   placeholder?: string;
   onSelect: (entry: ScopedStateVariable) => void;
+  onOpenNewPropertyModal?: (onCreated?: (entry: ScopedStateVariable) => void) => void;
 }
 
 function InlinePropertyPicker({
@@ -885,6 +1027,7 @@ function InlinePropertyPicker({
   filterType,
   placeholder,
   onSelect,
+  onOpenNewPropertyModal,
 }: InlinePropertyPickerProps) {
   const ec = COPY[lang].studio.board.edgeCond;
   const s = COPY[lang].studio.states;
@@ -904,6 +1047,7 @@ function InlinePropertyPicker({
 
   const typeLabel = (t: ScopedStateVariable['variable']['type']) => {
     if (t === 'number') return s.typeNumber;
+    if (t === 'timer') return s.typeTimer;
     if (t === 'boolean') return s.typeBoolean;
     if (t === 'choice') return s.typeChoice;
     return s.typeText;
@@ -912,7 +1056,11 @@ function InlinePropertyPicker({
   const groups = useMemo(() => {
     const q = query.trim().toLowerCase();
     const pool = filterType
-      ? scopedVariables.filter((v) => v.variable.type === filterType)
+      ? scopedVariables.filter((v) =>
+          filterType === 'number' || filterType === 'timer'
+            ? v.variable.type === 'number' || v.variable.type === 'timer'
+            : v.variable.type === filterType,
+        )
       : scopedVariables;
 
     const matchesQuery = (v: ScopedStateVariable) =>
@@ -933,6 +1081,22 @@ function InlinePropertyPicker({
     if (globalItems.length > 0) {
       out.push({ key: 'global', label: s.groupGlobal, items: globalItems });
     }
+
+    const containerGroups = new Map<string, { label: string; items: ScopedStateVariable[] }>();
+    for (const v of pool) {
+      if (v.scope !== 'group') continue;
+      if (!matchesQuery(v)) continue;
+      const gKey = v.groupDefId ?? v.groupId ?? 'group';
+      const grp = containerGroups.get(gKey) ?? {
+        label: v.groupName || s.groupGroups,
+        items: [],
+      };
+      grp.items.push(v);
+      containerGroups.set(gKey, grp);
+    }
+    containerGroups.forEach((grp, id) => {
+      out.push({ key: `group-${id}`, label: `${s.groupGroups} · ${grp.label}`, items: grp.items });
+    });
 
     // Group remaining asset properties by individual asset so "Cat", "Log" show clearly
     const assetGroups = new Map<string, { label: string; items: ScopedStateVariable[] }>();
@@ -991,15 +1155,15 @@ function InlinePropertyPicker({
           </div>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain py-1">
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-1 space-y-0.5">
           {groups.length === 0 ? (
             <div className="px-3 py-3 text-center text-[11px] text-[#94A3B8]">
               {filterType ? ec.noMatchingProp : ec.propNone}
             </div>
           ) : (
             groups.map((grp) => (
-              <div key={grp.key} className="mb-1 last:mb-0">
-                <div className="px-2.5 pt-1 pb-0.5 text-[10px] font-semibold text-[#64748B]">
+              <div key={grp.key} className="mb-1 last:mb-0 space-y-0.5">
+                <div className="px-2 pt-1 pb-0.5 text-[10px] font-semibold text-[#64748B]">
                   {grp.label}
                 </div>
                 {grp.items.map((entry) => {
@@ -1012,16 +1176,19 @@ function InlinePropertyPicker({
                         onSelect(entry);
                         setOpen(false);
                       }}
-                      className={`w-full px-2.5 py-1 text-left text-[11px] flex items-center justify-between gap-2 cursor-pointer ${
+                      className={`w-full px-2 py-1.5 rounded-lg text-left text-[11px] flex items-center justify-between gap-2 transition-colors cursor-pointer ${
                         isSelected
-                          ? 'bg-[#EFF6FF] text-[#0369A1] font-semibold'
+                          ? 'bg-[#F0F7FF] text-[#14244B] font-semibold'
                           : 'text-[#334155] hover:bg-[#F8FAFC]'
                       }`}
                     >
-                      <span className="truncate">{entry.fullKey}</span>
+                      <span className="truncate flex-1">{entry.fullKey}</span>
                       <span className="text-[10px] text-[#94A3B8] shrink-0">
                         {typeLabel(entry.variable.type)}
                       </span>
+                      {isSelected && (
+                        <Check className="w-3.5 h-3.5 text-[#2563EB] shrink-0" aria-hidden="true" />
+                      )}
                     </button>
                   );
                 })}
@@ -1029,6 +1196,31 @@ function InlinePropertyPicker({
             ))
           )}
         </div>
+
+        {onOpenNewPropertyModal && (
+          <div className="border-t border-[#E2E8F0] p-1 bg-[#F8FAFC] shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onOpenNewPropertyModal((entry) => {
+                  const matchesFilter =
+                    !filterType ||
+                    (filterType === 'number' || filterType === 'timer'
+                      ? entry.variable.type === 'number' || entry.variable.type === 'timer'
+                      : entry.variable.type === filterType);
+                  if (matchesFilter) {
+                    onSelect(entry);
+                  }
+                });
+              }}
+              className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] font-semibold text-[#2563EB] hover:bg-white transition-colors cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{lang === 'zh' ? '新增属性' : 'New Property'}</span>
+            </button>
+          </div>
+        )}
       </FloatingDropdownPortal>
     </div>
   );
@@ -1055,6 +1247,8 @@ export function ArrowConditionBuilder({
   titleOverride,
   onSave,
   onLinkSibling,
+  onStartShareBranch,
+  onOpenNewPropertyModal,
   onClear,
   onClose,
 }: ArrowConditionBuilderProps) {
@@ -1088,14 +1282,6 @@ export function ArrowConditionBuilder({
       clauses: [buildDefaultEventClause(fromNode, nodes, assetItems, lang)],
     };
   });
-
-  const numberTokens = useMemo(() => {
-    const vars = scopedVariables
-      .filter((v) => v.variable.type === 'number')
-      .map((v) => ({ key: v.fullKey, label: v.fullKey }));
-    const params = numericParameters.map((p) => ({ key: p.key, label: p.key }));
-    return [...vars, ...params];
-  }, [numericParameters, scopedVariables]);
 
   const updateClause = (id: string, next: EdgeConditionClause) => {
     setGroup((prev) => ({
@@ -1165,7 +1351,7 @@ export function ArrowConditionBuilder({
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
-      className="absolute z-50 bg-white rounded-2xl border border-[#CBD5E1] shadow-[0_20px_48px_rgba(20,36,75,0.22)] flex flex-col overflow-visible"
+      className="absolute z-[60] bg-white rounded-2xl border border-[#CBD5E1] shadow-[0_20px_48px_rgba(20,36,75,0.22)] flex flex-col overflow-visible"
     >
       {/* Header */}
       <div className="px-3 py-2 border-b border-[#E2E8F0] flex items-center justify-between gap-2 bg-[#F8FAFC] rounded-t-2xl">
@@ -1194,6 +1380,17 @@ export function ArrowConditionBuilder({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {edgeType === 'flow' && hasSavedCondition && onStartShareBranch && (
+            <button
+              type="button"
+              onClick={onStartShareBranch}
+              title={t.menuShareBranchBtn}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-[#0369A1] bg-[#F0F9FF] hover:bg-[#E0F2FE] border border-[#BAE6FD] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-3 h-3" aria-hidden="true" />
+              <span>{t.menuShareBranchShort}</span>
+            </button>
+          )}
           {hasSavedCondition && (
             <button
               type="button"
@@ -1358,7 +1555,7 @@ export function ArrowConditionBuilder({
                   fromNode={fromNode}
                   scopedVariables={scopedVariables}
                   numericParameters={numericParameters}
-                  numberTokens={numberTokens}
+                  onOpenNewPropertyModal={onOpenNewPropertyModal}
                   onUpdate={(next) => updateClause(clause.id, next)}
                 />
               )}
@@ -1514,7 +1711,26 @@ function EventClauseRow({
 
     const keepTarget =
       nextSpec.targetMode !== 'none' &&
-      nextSpec.targetRole === spec?.targetRole;
+      nextSpec.targetRole === spec?.targetRole &&
+      Boolean(clause.targetId);
+
+    let autoTarget: AssetItem | undefined;
+    if (!keepTarget && nextSpec.targetMode === 'required') {
+      const allowedTargetCats = getAllowedTargetCategories(nextSpec.targetRole);
+      const subjAsset = nextSubjectAssetId
+        ? assetItems.find((a) => a.id === nextSubjectAssetId)
+        : undefined;
+      autoTarget =
+        assetItems.find(
+          (a) =>
+            allowedTargetCats.includes(a.categoryId) &&
+            a.id !== nextSubjectAssetId &&
+            a.categoryId !== subjAsset?.categoryId,
+        ) ??
+        assetItems.find(
+          (a) => allowedTargetCats.includes(a.categoryId) && a.id !== nextSubjectAssetId,
+        );
+    }
 
     onUpdate({
       ...clause,
@@ -1524,9 +1740,9 @@ function EventClauseRow({
       eventId: nextSpec.id,
       customEventText: undefined,
       targetMode: nextSpec.targetMode,
-      targetId: keepTarget ? clause.targetId : undefined,
-      targetLabel: keepTarget ? clause.targetLabel : undefined,
-      targetKind: keepTarget ? clause.targetKind : undefined,
+      targetId: keepTarget ? clause.targetId : autoTarget?.id,
+      targetLabel: keepTarget ? clause.targetLabel : autoTarget?.name,
+      targetKind: keepTarget ? clause.targetKind : autoTarget ? 'asset' : undefined,
       distance: undefined,
     });
   };
@@ -1537,6 +1753,8 @@ function EventClauseRow({
         lang={lang}
         clause={clause}
         spec={spec}
+        fromNode={fromNode}
+        nodes={nodes}
         assetItems={assetItems}
         onChange={(patch) => onUpdate({ ...clause, ...patch })}
       />
@@ -1560,13 +1778,401 @@ function EventClauseRow({
   );
 }
 
+function ArrowConditionFormulaEditor({
+  lang,
+  clause,
+  scopedVariables,
+  numericParameters,
+  onOpenNewPropertyModal,
+  onUpdate,
+}: {
+  lang: Language;
+  clause: PropertyConditionClause;
+  scopedVariables: ScopedStateVariable[];
+  numericParameters: NumericFormulaSymbol[];
+  onOpenNewPropertyModal?: (onCreated?: (entry: ScopedStateVariable) => void) => void;
+  onUpdate: (patch: Partial<PropertyConditionClause>) => void;
+}) {
+  const b = COPY[lang].studio.board;
+  const s = COPY[lang].studio.states;
+  const [varsOpen, setVarsOpen] = useState(false);
+  const [varQuery, setVarQuery] = useState('');
+  const [fxOpen, setFxOpen] = useState(false);
+
+  const varsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const varSearchRef = useRef<HTMLInputElement | null>(null);
+  const fxBtnRef = useRef<HTMLButtonElement | null>(null);
+  const formulaInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (varsOpen) {
+      requestAnimationFrame(() => varSearchRef.current?.focus());
+    } else {
+      setVarQuery('');
+    }
+  }, [varsOpen]);
+
+  const eligibleVariables = useMemo(
+    () =>
+      scopedVariables.filter(
+        (v) => v.variable.type === 'number' || v.variable.type === 'timer',
+      ),
+    [scopedVariables],
+  );
+
+  // Selected variable/parameter keys (step 1); fall back to tokens already present in formulaExpression
+  const selectedKeys = useMemo(() => {
+    if (clause.formulaVariableIds && clause.formulaVariableIds.length > 0) {
+      return clause.formulaVariableIds;
+    }
+    const expr = (clause.formulaExpression ?? '').toLowerCase();
+    if (!expr) return [];
+    const found: string[] = [];
+    for (const v of eligibleVariables) {
+      if (expr.includes(v.fullKey.toLowerCase()) && !found.includes(v.fullKey)) {
+        found.push(v.fullKey);
+      }
+    }
+    for (const p of numericParameters) {
+      if (expr.includes(p.key.toLowerCase()) && !found.includes(p.key)) {
+        found.push(p.key);
+      }
+    }
+    return found;
+  }, [clause.formulaExpression, clause.formulaVariableIds, eligibleVariables, numericParameters]);
+
+  const groupedOptions = useMemo(() => {
+    const q = varQuery.trim().toLowerCase();
+    const defs: {
+      key: string;
+      label: string;
+      items: { key: string; label: string; badge: string }[];
+    }[] = [
+      { key: 'global', label: s.groupGlobal, items: [] },
+      { key: 'group', label: s.groupGroups, items: [] },
+      { key: 'characters', label: s.groupCharacters, items: [] },
+      { key: 'objects', label: s.groupObjects, items: [] },
+      { key: 'backgrounds', label: s.groupBackgrounds, items: [] },
+      { key: 'params', label: b.propFormulaParamsGroup, items: [] },
+    ];
+
+    for (const entry of eligibleVariables) {
+      const targetKey =
+        entry.scope === 'global'
+          ? 'global'
+          : entry.scope === 'group'
+            ? 'group'
+            : entry.assetCategoryId ?? 'objects';
+      const group = defs.find((d) => d.key === targetKey);
+      if (!group) continue;
+      if (
+        q &&
+        !group.label.toLowerCase().includes(q) &&
+        !entry.fullKey.toLowerCase().includes(q) &&
+        !entry.variable.name.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      group.items.push({
+        key: entry.fullKey,
+        label: entry.fullKey,
+        badge: entry.variable.type === 'timer' ? s.typeTimer : s.typeNumber,
+      });
+    }
+
+    const paramsGroup = defs.find((d) => d.key === 'params')!;
+    for (const p of numericParameters) {
+      if (
+        q &&
+        !paramsGroup.label.toLowerCase().includes(q) &&
+        !p.key.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      paramsGroup.items.push({
+        key: p.key,
+        label: p.key,
+        badge: String(p.value),
+      });
+    }
+
+    return defs.filter((g) => g.items.length > 0);
+  }, [b.propFormulaParamsGroup, eligibleVariables, numericParameters, s, varQuery]);
+
+  const toggleSelectedKey = (key: string) => {
+    const exists = selectedKeys.includes(key);
+    const nextKeys = exists
+      ? selectedKeys.filter((k) => k !== key)
+      : [...selectedKeys, key];
+    const currentFormula = (clause.formulaExpression ?? '').trim();
+    if (!exists && !currentFormula) {
+      onUpdate({ formulaVariableIds: nextKeys, formulaExpression: key });
+    } else {
+      onUpdate({ formulaVariableIds: nextKeys });
+    }
+  };
+
+  const insertToken = (token: string) => {
+    const input = formulaInputRef.current;
+    const raw = clause.formulaExpression ?? '';
+    if (
+      input &&
+      typeof input.selectionStart === 'number' &&
+      typeof input.selectionEnd === 'number'
+    ) {
+      const start = input.selectionStart;
+      const end = input.selectionEnd;
+      const before = raw.slice(0, start);
+      const after = raw.slice(end);
+      const padLeft = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+      const padRight = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
+      const nextExpr = `${before}${padLeft}${token}${padRight}${after}`;
+      onUpdate({ formulaExpression: nextExpr });
+      requestAnimationFrame(() => {
+        const nextPos = before.length + padLeft.length + token.length + padRight.length;
+        input.focus();
+        input.setSelectionRange(nextPos, nextPos);
+      });
+      return;
+    }
+    const trimmedEnd = raw.trimEnd();
+    onUpdate({ formulaExpression: trimmedEnd ? `${trimmedEnd} ${token}` : token });
+  };
+
+  const evalResult = evaluateNumberFormula(
+    clause.formulaExpression ?? '',
+    scopedVariables,
+    numericParameters,
+  );
+
+  return (
+    <div className="p-2 rounded-lg bg-white border border-[#E2E8F0] space-y-2">
+      {/* Step 1: Searchable Multi-Select Property & Parameter Picker */}
+      <div className="space-y-1">
+        <span className="text-[10px] font-medium text-[#64748B] block">
+          {b.propFormulaSelectVars}
+        </span>
+
+        <button
+          ref={varsBtnRef}
+          type="button"
+          onClick={() => setVarsOpen((v) => !v)}
+          className="w-full px-2 py-1 rounded-md bg-white border border-[#CBD5E1] hover:border-[#94A3B8] text-[11px] flex items-center justify-between gap-1.5 cursor-pointer"
+        >
+          <span
+            className={`truncate ${
+              selectedKeys.length > 0
+                ? 'font-semibold text-[#14244B]'
+                : 'text-[#94A3B8]'
+            }`}
+          >
+            {selectedKeys.length > 0
+              ? `${selectedKeys.length} ${lang === 'zh' ? '项已勾选' : 'selected'}`
+              : b.propFormulaSelectVarsPh}
+          </span>
+          <ChevronDown
+            className={`w-3 h-3 text-[#64748B] shrink-0 transition-transform ${
+              varsOpen ? 'rotate-180' : ''
+            }`}
+            aria-hidden="true"
+          />
+        </button>
+
+        <FloatingDropdownPortal
+          open={varsOpen}
+          anchorRef={varsBtnRef}
+          width={280}
+          estimatedHeight={240}
+          onClose={() => setVarsOpen(false)}
+        >
+          <div className="p-1.5 border-b border-[#F1F5F9] shrink-0">
+            <div className="relative">
+              <Search
+                className="w-3 h-3 text-[#94A3B8] absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                ref={varSearchRef}
+                type="text"
+                value={varQuery}
+                onChange={(e) => setVarQuery(e.target.value)}
+                placeholder={b.propFormulaSearchVarsPh}
+                className="w-full pl-6 pr-2 py-1 text-[11px] text-[#14244B] bg-[#F8FAFC] border border-[#E2E8F0] rounded-md focus:outline-none focus:bg-white focus:border-[#4E9AE3]"
+              />
+            </div>
+          </div>
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-1 space-y-0.5">
+            {groupedOptions.length === 0 ? (
+              <div className="px-3 py-3 text-center text-[11px] text-[#94A3B8]">
+                {b.assetNoMatch}
+              </div>
+            ) : (
+              groupedOptions.map((grp) => (
+                <div key={grp.key} className="mb-1 last:mb-0 space-y-0.5">
+                  <div className="px-2 pt-1 pb-0.5 text-[10px] font-medium text-[#64748B]">
+                    {grp.label}
+                  </div>
+                  {grp.items.map((item) => {
+                    const checked = selectedKeys.includes(item.key);
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => toggleSelectedKey(item.key)}
+                        className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
+                          checked ? 'bg-[#F0F7FF]' : 'hover:bg-[#F8FAFC]'
+                        }`}
+                      >
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-[11px] font-semibold font-mono text-[#14244B] truncate">
+                            {item.label}
+                          </span>
+                          <span className="block text-[10px] text-[#64748B] truncate">
+                            {item.badge}
+                          </span>
+                        </span>
+                        {checked && (
+                          <Check className="w-3.5 h-3.5 text-[#2563EB] shrink-0" aria-hidden="true" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))
+            )}
+          </div>
+          {onOpenNewPropertyModal && (
+            <div className="border-t border-[#E2E8F0] p-1 bg-[#F8FAFC] shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setVarsOpen(false);
+                  onOpenNewPropertyModal((entry) => {
+                    if (
+                      (entry.variable.type === 'number' || entry.variable.type === 'timer') &&
+                      !selectedKeys.includes(entry.fullKey)
+                    ) {
+                      toggleSelectedKey(entry.fullKey);
+                    }
+                  });
+                }}
+                className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] font-semibold text-[#2563EB] hover:bg-white transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{lang === 'zh' ? '新增属性' : 'New Property'}</span>
+              </button>
+            </div>
+          )}
+        </FloatingDropdownPortal>
+
+        {/* Checked variables/parameters chips (click chip to insert into formula) */}
+        {selectedKeys.length > 0 && (
+          <div className="flex flex-wrap gap-1 pt-0.5">
+            {selectedKeys.map((key) => (
+              <span
+                key={key}
+                className="inline-flex items-center rounded bg-[#F8FAFC] border border-[#CBD5E1] text-[10px] font-mono text-[#14244B] overflow-hidden"
+              >
+                <button
+                  type="button"
+                  onClick={() => insertToken(key)}
+                  title={lang === 'zh' ? '点击插入公式' : 'Click to insert'}
+                  className="px-1.5 py-0.5 hover:bg-[#EFF6FF] hover:text-[#2563EB] transition-colors cursor-pointer"
+                >
+                  {key}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => toggleSelectedKey(key)}
+                  aria-label={`Remove ${key}`}
+                  className="px-1 py-0.5 text-[#94A3B8] hover:text-[#DC2626] hover:bg-[#FEE2E2] cursor-pointer"
+                >
+                  <X className="w-2.5 h-2.5" aria-hidden="true" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Step 2: Formula Input with left `fx` operator menu */}
+      <div className="space-y-1">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[10px] font-medium text-[#64748B]">
+            {b.propFormulaWriteExpr}
+          </span>
+          <span
+            className={`text-[10px] font-mono tabular-nums ${
+              evalResult.ok ? 'text-[#047857]' : 'text-[#B91C1C]'
+            }`}
+          >
+            {evalResult.ok ? `= ${evalResult.value}` : b.propFormulaInvalid}
+          </span>
+        </div>
+
+        <div className="relative flex items-stretch">
+          <button
+            ref={fxBtnRef}
+            type="button"
+            onClick={() => setFxOpen((v) => !v)}
+            title={b.propFormulaOps}
+            className={`px-2 py-1 rounded-l-md border border-r-0 text-[11px] font-serif italic font-bold inline-flex items-center gap-0.5 shrink-0 transition-colors cursor-pointer ${
+              fxOpen
+                ? 'bg-[#14244B] border-[#14244B] text-white'
+                : 'bg-[#F1F5F9] border-[#CBD5E1] text-[#14244B] hover:bg-[#E2E8F0]'
+            }`}
+          >
+            <span>fx</span>
+            <ChevronDown className="w-2.5 h-2.5" aria-hidden="true" />
+          </button>
+
+          <input
+            ref={formulaInputRef}
+            type="text"
+            value={clause.formulaExpression ?? ''}
+            onChange={(e) => onUpdate({ formulaExpression: e.target.value })}
+            placeholder={b.propFormulaPh}
+            className="flex-1 min-w-0 px-2.5 py-1 font-mono text-[11px] font-medium text-[#14244B] bg-white border border-[#CBD5E1] rounded-r-md focus:outline-none focus:border-[#0284C7]"
+          />
+
+          <FloatingDropdownPortal
+            open={fxOpen}
+            anchorRef={fxBtnRef}
+            width={210}
+            estimatedHeight={100}
+            onClose={() => setFxOpen(false)}
+          >
+            <div className="p-2 space-y-1.5">
+              <div className="text-[10px] font-semibold text-[#64748B]">
+                {b.propFormulaOps}
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {NUMBER_FORMULA_OPS.map((opTok) => (
+                  <button
+                    key={opTok}
+                    type="button"
+                    onClick={() => insertToken(opTok)}
+                    className="px-2 py-1 rounded-md bg-[#F1F5F9] hover:bg-[#DBEAFE] hover:text-[#1D4ED8] font-mono text-[11px] font-semibold text-[#14244B] transition-colors cursor-pointer"
+                  >
+                    {opTok}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </FloatingDropdownPortal>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function PropertyClauseRow({
   lang,
   clause,
   fromNode,
   scopedVariables,
   numericParameters,
-  numberTokens,
+  onOpenNewPropertyModal,
   onUpdate,
 }: {
   lang: Language;
@@ -1574,7 +2180,7 @@ function PropertyClauseRow({
   fromNode: BoardNode | undefined;
   scopedVariables: ScopedStateVariable[];
   numericParameters: NumericFormulaSymbol[];
-  numberTokens: { key: string; label: string }[];
+  onOpenNewPropertyModal?: (onCreated?: (entry: ScopedStateVariable) => void) => void;
   onUpdate: (next: PropertyConditionClause) => void;
 }) {
   const b = COPY[lang].studio.board;
@@ -1585,9 +2191,26 @@ function PropertyClauseRow({
   const comparators = getComparatorsForType(propType);
   const activeComp = comparators.find((c) => c.value === clause.comparator) ?? comparators[0];
 
+  const isNumericLike = propType === 'number' || propType === 'timer';
+
   const handlePickProperty = (entry: ScopedStateVariable) => {
     const t = entry.variable.type;
     const typeChanged = t !== propType;
+    const nextIsNumeric = t === 'number' || t === 'timer';
+    const timerDefaultLit =
+      (entry.variable.timerDirection ?? 'down') === 'down'
+        ? String(
+            entry.variable.hasTimerEnding &&
+              typeof entry.variable.timerEndingValue === 'number'
+              ? entry.variable.timerEndingValue
+              : 0,
+          )
+        : String(
+            entry.variable.hasTimerEnding &&
+              typeof entry.variable.timerEndingValue === 'number'
+              ? entry.variable.timerEndingValue
+              : Number(entry.variable.initialValue) || 0,
+          );
     onUpdate({
       ...clause,
       propertyId: entry.variable.id,
@@ -1597,40 +2220,33 @@ function PropertyClauseRow({
       literalValue:
         t === 'choice'
           ? entry.variable.options?.[0] ?? String(entry.variable.initialValue ?? '')
-          : t === 'number'
+          : t === 'timer'
             ? typeChanged
-              ? String(Number(entry.variable.initialValue) || 0)
-              : clause.literalValue ?? '0'
-            : typeChanged
-              ? String(entry.variable.initialValue ?? '')
-              : clause.literalValue ?? '',
+              ? timerDefaultLit
+              : clause.literalValue ?? timerDefaultLit
+            : t === 'number'
+              ? typeChanged
+                ? String(Number(entry.variable.initialValue) || 0)
+                : clause.literalValue ?? '0'
+              : typeChanged
+                ? String(entry.variable.initialValue ?? '')
+                : clause.literalValue ?? '',
       comparePropertyId: typeChanged ? undefined : clause.comparePropertyId,
       formulaExpression:
-        t === 'number' ? clause.formulaExpression || entry.fullKey : undefined,
-    });
-  };
-
-  const formulaEval =
-    propType === 'number' && clause.valueMode === 'formula'
-      ? evaluateNumberFormula(
-          clause.formulaExpression ?? '',
-          scopedVariables,
-          numericParameters,
-        )
-      : null;
-
-  const appendFormulaToken = (token: string) => {
-    const cur = (clause.formulaExpression ?? '').trimEnd();
-    onUpdate({
-      ...clause,
-      formulaExpression: cur ? `${cur} ${token}` : token,
+        nextIsNumeric ? clause.formulaExpression || entry.fullKey : undefined,
+      formulaVariableIds:
+        nextIsNumeric
+          ? clause.formulaVariableIds?.length
+            ? clause.formulaVariableIds
+            : [entry.fullKey]
+          : undefined,
     });
   };
 
   const hidesRhs = Boolean(activeComp.hidesRightValue);
 
   const valueModes: { mode: PropertyValueMode; label: string }[] =
-    propType === 'number'
+    isNumericLike
       ? [
           { mode: 'literal', label: ec.valModeNumber },
           { mode: 'property', label: ec.valModeProp },
@@ -1651,6 +2267,7 @@ function PropertyClauseRow({
           fromNode={fromNode}
           scopedVariables={scopedVariables}
           onSelect={handlePickProperty}
+          onOpenNewPropertyModal={onOpenNewPropertyModal}
         />
 
         {/* Block 2: Comparator (strictly by unit) */}
@@ -1673,15 +2290,22 @@ function PropertyClauseRow({
 
         {/* Block 3: Comparison Value */}
         {selectedEntry && !hidesRhs && (
-          <div className="inline-flex items-center gap-1 flex-wrap">
-            {clause.valueMode === 'literal' && propType === 'number' && (
-              <input
-                type="number"
-                step="any"
-                value={clause.literalValue ?? '0'}
-                onChange={(e) => onUpdate({ ...clause, literalValue: e.target.value })}
-                className="h-7 w-20 px-2 rounded-lg bg-white border border-[#CBD5E1] font-mono tabular-nums text-[11px] font-semibold text-[#14244B] focus:outline-none focus:border-[#0284C7]"
-              />
+          <div className="inline-flex items-center gap-1.5 flex-wrap">
+            {clause.valueMode === 'literal' && isNumericLike && (
+              <div className="inline-flex items-center gap-1">
+                <input
+                  type="number"
+                  step="any"
+                  value={clause.literalValue ?? '0'}
+                  onChange={(e) => onUpdate({ ...clause, literalValue: e.target.value })}
+                  className="h-7 w-20 px-2 rounded-lg bg-white border border-[#CBD5E1] font-mono tabular-nums text-[11px] font-semibold text-[#14244B] focus:outline-none focus:border-[#0284C7]"
+                />
+                {propType === 'timer' && (
+                  <span className="text-[10.5px] font-medium text-[#64748B]">
+                    {formatTimerUnitShort(selectedEntry.variable.timerUnit, lang)}
+                  </span>
+                )}
+              </div>
             )}
 
             {clause.valueMode === 'literal' && propType === 'choice' && (
@@ -1717,78 +2341,61 @@ function PropertyClauseRow({
                 filterType={propType}
                 placeholder={ec.propPick}
                 onSelect={(rhs) => onUpdate({ ...clause, comparePropertyId: rhs.variable.id })}
+                onOpenNewPropertyModal={onOpenNewPropertyModal}
               />
             )}
-
-            {/* Compact Value / Property / Formula Mode Toggle */}
-            <div className="inline-flex items-center p-0.5 rounded-md bg-[#E2E8F0]/70">
-              {valueModes.map((m) => (
-                <button
-                  key={m.mode}
-                  type="button"
-                  onClick={() => onUpdate({ ...clause, valueMode: m.mode })}
-                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                    clause.valueMode === m.mode
-                      ? 'bg-white text-[#14244B] shadow-2xs'
-                      : 'text-[#64748B] hover:text-[#14244B]'
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
           </div>
         )}
       </div>
 
-      {/* Expanded Hybrid Formula Bar when Number Formula mode is active */}
-      {selectedEntry && !hidesRhs && propType === 'number' && clause.valueMode === 'formula' && (
-        <div className="p-2 rounded-lg bg-white border border-[#E2E8F0] space-y-1.5">
-          <input
-            type="text"
-            value={clause.formulaExpression ?? ''}
-            onChange={(e) => onUpdate({ ...clause, formulaExpression: e.target.value })}
-            placeholder={b.propFormulaPh}
-            className="w-full px-2 py-1 font-mono text-[11px] font-medium text-[#14244B] bg-[#F8FAFC] border border-[#CBD5E1] rounded-md focus:outline-none focus:border-[#0284C7]"
-          />
-          {numberTokens.length > 0 && (
-            <div className="flex flex-wrap gap-1">
-              {numberTokens.map((tok) => (
-                <button
-                  key={tok.key}
-                  type="button"
-                  onClick={() => appendFormulaToken(tok.key)}
-                  className="px-1.5 py-0.5 rounded bg-[#F8FAFC] border border-[#CBD5E1] hover:border-[#0284C7] text-[10px] font-mono text-[#14244B] cursor-pointer"
-                >
-                  {tok.label}
-                </button>
-              ))}
-            </div>
-          )}
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1">
-              {NUMBER_FORMULA_OPS.map((op) => (
-                <button
-                  key={op}
-                  type="button"
-                  onClick={() => appendFormulaToken(op)}
-                  className="w-5 h-5 rounded bg-[#F1F5F9] hover:bg-[#E2E8F0] font-mono text-[11px] font-semibold text-[#14244B] flex items-center justify-center cursor-pointer"
-                >
-                  {op}
-                </button>
-              ))}
-            </div>
-            {formulaEval && (
-              <span
-                className={`text-[10px] font-mono tabular-nums ${
-                  formulaEval.ok ? 'text-[#047857]' : 'text-[#B91C1C]'
+      {/* Single-Select Checkable Mode Picker (Value / Property / Formula) */}
+      {selectedEntry && !hidesRhs && (
+        <div
+          role="radiogroup"
+          aria-label="Comparison value mode"
+          className="flex items-center gap-1.5 flex-wrap pt-0.5"
+        >
+          {valueModes.map((m) => {
+            const checked = clause.valueMode === m.mode;
+            return (
+              <button
+                key={m.mode}
+                type="button"
+                role="radio"
+                aria-checked={checked}
+                onClick={() => onUpdate({ ...clause, valueMode: m.mode })}
+                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[10.5px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  checked
+                    ? 'bg-[#F0F7FF] border-[#93C5FD] text-[#1D4ED8]'
+                    : 'bg-white border-[#E2E8F0] text-[#475569] hover:border-[#CBD5E1] hover:text-[#14244B]'
                 }`}
               >
-                {formulaEval.ok ? `= ${formulaEval.value}` : b.propFormulaInvalid}
-              </span>
-            )}
-          </div>
+                <span
+                  className={`w-3.5 h-3.5 rounded-[4px] border flex items-center justify-center shrink-0 transition-colors ${
+                    checked
+                      ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                      : 'bg-white border-[#94A3B8]'
+                  }`}
+                >
+                  {checked && <Check className="w-2.5 h-2.5 stroke-[3]" aria-hidden="true" />}
+                </span>
+                <span>{m.label}</span>
+              </button>
+            );
+          })}
         </div>
+      )}
+
+      {/* 2-Step Formula Editor (matches Outcome's Formula editor) */}
+      {selectedEntry && !hidesRhs && isNumericLike && clause.valueMode === 'formula' && (
+        <ArrowConditionFormulaEditor
+          lang={lang}
+          clause={clause}
+          scopedVariables={scopedVariables}
+          numericParameters={numericParameters}
+          onOpenNewPropertyModal={onOpenNewPropertyModal}
+          onUpdate={(patch) => onUpdate({ ...clause, ...patch })}
+        />
       )}
     </div>
   );

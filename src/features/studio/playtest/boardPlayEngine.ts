@@ -9,17 +9,30 @@ import {
 } from '../design-board/arrowConditionModel';
 import {
   NODE_CATALOG,
+  actionKindToMechanic,
+  createDefaultChallengeSpawning,
   extractSpeakerFromText,
   formatActionControlKey,
   getNodeAssetIds,
   inferCardFieldsFromText,
+  isActionOwnerKind,
+  parseActionExecutionKind,
   parseOutcomeDeltasFromText,
+  resolveActionBehavior,
+  resolveChallengeBehaviors,
   resolveEdgeType,
+  type ActionCategoryMode,
   type ActionControlConfig,
+  type ActionDialogueChoiceConfig,
+  type ActionExecutionKind,
   type ActionMechanic,
+  type ActionObjectInteractionConfig,
   type BoardEdge,
   type BoardNode,
+  type CardParameterItem,
+  type ChallengeBehaviorConfig,
   type ChallengePattern,
+  type ChallengeSpawningConfig,
   type ChallengeSpeed,
   type ChallengeVisual,
   type OutcomeVisualKind,
@@ -64,13 +77,13 @@ export interface PlaySpatialSnapshot {
 export interface RuntimeEventRecord {
   subjectInstanceId?: string;
   targetInstanceId?: string;
+  subjectRuleAssetIds?: string[];
+  targetRuleAssetIds?: string[];
   eventId: string;
   subjectAssetId?: string;
-  subjectRuleAssetIds?: string[];
-  subjectRole?: 'hero' | 'hazard' | 'projectile' | 'timer';
+  subjectRole?: 'hero' | 'hazard' | 'projectile' | 'timer' | 'ui';
   targetAssetId?: string;
-  targetRuleAssetIds?: string[];
-  targetRole?: 'hero' | 'hazard' | 'projectile' | 'timer';
+  targetRole?: 'hero' | 'hazard' | 'projectile' | 'timer' | 'ui';
 }
 
 export interface PlayRuntimeContext {
@@ -196,12 +209,12 @@ function evaluatePropertyClause(
   if (!entry) return false;
   const { variable, playValue } = entry;
 
-  if (variable.type === 'number') {
+  if (variable.type === 'number' || variable.type === 'timer') {
     const actual = Number(playValue);
     let threshold: number | null = null;
     if (clause.valueMode === 'property' && clause.comparePropertyId) {
       const rhsEntry = scopedVariables.find((v) => v.variable.id === clause.comparePropertyId);
-      if (rhsEntry && rhsEntry.variable.type === 'number') {
+      if (rhsEntry && (rhsEntry.variable.type === 'number' || rhsEntry.variable.type === 'timer')) {
         threshold = Number(rhsEntry.playValue);
       }
     } else if (clause.valueMode === 'formula') {
@@ -329,7 +342,7 @@ function evaluateEventClause(
   // Check recorded entity-scoped events first
   for (const rec of records) {
     if (normalizeEventId(rec.eventId) !== normalizedId) continue;
-    const subjOk =
+    const directSubjOk =
       !subjectSpecified ||
       matchesConditionEntity(
         clause.subjectAssetId,
@@ -338,9 +351,7 @@ function evaluateEventClause(
         rec.subjectRole,
         rec.subjectRuleAssetIds,
       );
-    if (!subjOk) continue;
-
-    const tgtOk =
+    const directTgtOk =
       !targetSpecified ||
       matchesConditionEntity(
         clause.targetId,
@@ -349,7 +360,26 @@ function evaluateEventClause(
         rec.targetRole,
         rec.targetRuleAssetIds,
       );
-    if (tgtOk) return true;
+    if (directSubjOk && directTgtOk) return true;
+
+    // 'touches' is physically symmetric (A touches B <=> B touches A)
+    if (normalizedId === 'touches' && subjectSpecified && targetSpecified) {
+      const swappedSubjOk = matchesConditionEntity(
+        clause.subjectAssetId,
+        clause.subjectKind,
+        rec.targetAssetId,
+        rec.targetRole,
+        rec.targetRuleAssetIds,
+      );
+      const swappedTgtOk = matchesConditionEntity(
+        clause.targetId,
+        clause.targetKind,
+        rec.subjectAssetId,
+        rec.subjectRole,
+        rec.subjectRuleAssetIds,
+      );
+      if (swappedSubjOk && swappedTgtOk) return true;
+    }
   }
 
   // Fallback for legacy/unscoped tests if no scoped records matched and neither entity is specified
@@ -357,48 +387,10 @@ function evaluateEventClause(
     return true;
   }
 
-  if (!spatial) return false;
-
-  const heroCenterY = spatial.heroY - 22;
-  const hasActiveHazard = spatial.hasHazard && !spatial.hazardResolved;
-
-  const heroMatchesSubject =
-    !subjectSpecified ||
-    (heroAssetId !== undefined && clause.subjectAssetId === heroAssetId);
-  const hazardMatchesSubject =
-    !subjectSpecified ||
-    (hazardAssetId !== undefined && clause.subjectAssetId === hazardAssetId);
-  const heroMatchesTarget =
-    !targetSpecified ||
-    (heroAssetId !== undefined && clause.targetId === heroAssetId);
-  const hazardMatchesTarget =
-    !targetSpecified ||
-    (hazardAssetId !== undefined && clause.targetId === hazardAssetId);
-
-  switch (normalizedId) {
-    case 'jumps':
-      return heroMatchesSubject && !spatial.onGround && spatial.heroVy < 0;
-    case 'lands':
-      return (
-        heroMatchesSubject &&
-        spatial.onGround &&
-        Boolean(events?.has('was_airborne'))
-      );
-    case 'blocks':
-      return heroMatchesSubject && spatial.shieldTimer > 0 && hasActiveHazard && hazardMatchesTarget && Math.hypot(spatial.hazardX - spatial.heroX, spatial.hazardY - heroCenterY) < 48;
-    case 'touches': {
-      if (!hasActiveHazard) return false;
-      const touching =
-        Math.hypot(spatial.hazardX - spatial.heroX, spatial.hazardY - heroCenterY) < 38;
-      if (!touching) return false;
-      return (
-        (heroMatchesSubject && hazardMatchesTarget) ||
-        (hazardMatchesSubject && heroMatchesTarget)
-      );
-    }
-    default:
-      return false;
-  }
+  // All discrete gameplay events (touches, hits, blocks, avoids, lands, is_clicked, is_hovered)
+  // are emitted as single-shot records at the exact frame they occur — never use continuous
+  // spatial polling here, or property-updating Outcomes would re-trigger in a React effect loop!
+  return false;
 }
 
 export function evaluateEdgeConditionGroup(
@@ -464,7 +456,7 @@ export function evaluateEdgeCondition(
     const { entry, rest, negatedPrefix } = varMatch;
     const { variable, playValue } = entry;
 
-    if (variable.type === 'number') {
+    if (variable.type === 'number' || variable.type === 'timer') {
       const opMatch = rest.match(
         /^(>=|<=|!=|==|=|>|<)\s*(-?\d+(?:\.\d+)?|[零一二两三四五六七八九十])/,
       );
@@ -650,6 +642,7 @@ export function extractCustomFlagConditions(
  */
 export function hasCardContent(node: BoardNode): boolean {
   if (!NODE_CATALOG[node.kind].isPlayable) return false;
+  if (node.kind === 'flow-control') return true;
   if (node.kind === 'group') {
     return Boolean(
       node.title.trim() ||
@@ -658,22 +651,36 @@ export function hasCardContent(node: BoardNode): boolean {
         node.availableWhenGroup?.clauses.length,
     );
   }
-  if (node.fields.visualOutcome?.assetId) return true;
   if (node.note.trim().length > 0) return true;
   if (node.title.trim().length > 0) return true;
   if (node.manualFields.length > 0) return true;
   if (getNodeAssetIds(node).length > 0) return true;
   if ((node.fields.relatedProperties?.length ?? 0) > 0) return true;
+  if (
+    node.kind === 'outcome' &&
+    (node.fields.outcomeBehaviorChange ||
+      node.fields.outcomeSpawningChange ||
+      node.fields.outcomeChangingAssetId)
+  ) {
+    return true;
+  }
+  if (node.kind === 'action' && (node.fields.actionControl || node.fields.actionMechanic)) {
+    return true;
+  }
   if (node.promptInput) {
     const p = node.promptInput;
     if (
       p.obstacle?.trim() ||
       p.obstacleAction?.trim() ||
-      p.sceneName?.trim() ||
-      p.sceneLimit?.trim() ||
       p.playerAction?.trim() ||
+      p.actorAssetId ||
+      p.actorName?.trim() ||
       p.outcomeTargetLabel?.trim() ||
-      p.outcomeChange?.trim()
+      p.outcomeChange?.trim() ||
+      p.outcomeNewBehaviorText?.trim() ||
+      p.outcomeBehaviorChangeText?.trim() ||
+      p.outcomeSpawningChangeText?.trim() ||
+      p.outcomeChangingTargetAssetId
     ) {
       return true;
     }
@@ -746,35 +753,15 @@ export function evaluateGroupAvailability(
   );
 }
 
-/** Only authored edges enable execution; enclosing groups expose connected children. */
-export function getConnectedPlayableNodeIds(nodes: BoardNode[], edges: BoardEdge[]): Set<string> {
-  const map = new Map(getPlayableNodes(nodes).map((node) => [node.id, node]));
-  const connected = new Set<string>();
-  for (const edge of edges) {
-    if (!map.has(edge.toId) || (edge.fromId !== null && !map.has(edge.fromId))) continue;
-    connected.add(edge.toId);
-    if (edge.fromId !== null) connected.add(edge.fromId);
-  }
-  for (const id of [...connected]) {
-    let parentId = map.get(id)?.parentId;
-    const seen = new Set<string>();
-    while (parentId && !seen.has(parentId)) {
-      seen.add(parentId);
-      if (map.has(parentId)) connected.add(parentId);
-      parentId = map.get(parentId)?.parentId;
-    }
-  }
-  return connected;
-}
-
 export function getGroupLocalRoots(
   groupId: string,
   nodes: BoardNode[],
   edges: BoardEdge[],
 ): BoardNode[] {
   const playable = getPlayableNodes(nodes);
-  const connected = getConnectedPlayableNodeIds(nodes, edges);
-  const directChildren = playable.filter((n) => n.parentId === groupId && connected.has(n.id));
+  const directChildren = playable.filter(
+    (n) => n.parentId === groupId && n.kind !== 'flow-control',
+  );
   if (directChildren.length === 0) return [];
 
   const allNodeMap = new Map(nodes.map((n) => [n.id, n]));
@@ -799,9 +786,9 @@ export function getGroupLocalRoots(
       const to = directChildren.find((n) => n.id === edge.toId);
       if (!from || !to) continue;
       if (resolveEdgeType(edge, allNodeMap) === 'association') {
-        if (from.kind === 'challenge' && to.kind === 'action') {
+        if (isActionOwnerKind(from.kind) && to.kind === 'action') {
           associatedActionIds.add(to.id);
-        } else if (from.kind === 'action' && to.kind === 'challenge') {
+        } else if (from.kind === 'action' && isActionOwnerKind(to.kind)) {
           associatedActionIds.add(from.id);
         }
         continue;
@@ -843,21 +830,186 @@ export function getGroupLocalRoots(
 export function collectNumericBoardParameters(nodes: BoardNode[]): NumericFormulaSymbol[] {
   const symbols: NumericFormulaSymbol[] = [];
   const seen = new Set<string>();
+  const pushParam = (param: CardParameterItem) => {
+    const name = param.name.trim();
+    if (!name) return;
+    const lower = name.toLowerCase();
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    symbols.push({
+      key: name,
+      value: Number.isFinite(param.value) ? param.value : 0,
+      source: 'parameter',
+    });
+  };
   for (const node of nodes) {
     for (const param of node.fields.relatedParameters ?? []) {
-      const name = param.name.trim();
-      if (!name) continue;
-      const lower = name.toLowerCase();
-      if (seen.has(lower)) continue;
-      seen.add(lower);
-      symbols.push({
-        key: name,
-        value: Number.isFinite(param.value) ? param.value : 0,
-        source: 'parameter',
-      });
+      pushParam(param);
+    }
+    for (const param of node.fields.actionBehavior?.parameters ?? []) {
+      pushParam(param);
+    }
+    for (const beh of node.fields.relatedBehaviors ?? []) {
+      for (const param of beh.parameters ?? []) {
+        pushParam(param);
+      }
     }
   }
   return symbols;
+}
+
+/**
+ * Collects numeric Parameters scoped to a specific sticker:
+ * - all stickers inside the same Group (if any), AND
+ * - all stickers directly or indirectly connected via any board edge (flow or association, including via Group edges).
+ */
+export function collectScopedNumericParameters(
+  targetNodeId: string,
+  nodes: BoardNode[],
+  edges: BoardEdge[],
+): NumericFormulaSymbol[] {
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  if (!nodeMap.has(targetNodeId)) return [];
+
+  const adj = new Map<string, Set<string>>();
+  const link = (a: string, b: string) => {
+    if (a === b || !nodeMap.has(a) || !nodeMap.has(b)) return;
+    let sa = adj.get(a);
+    if (!sa) {
+      sa = new Set<string>();
+      adj.set(a, sa);
+    }
+    sa.add(b);
+    let sb = adj.get(b);
+    if (!sb) {
+      sb = new Set<string>();
+      adj.set(b, sb);
+    }
+    sb.add(a);
+  };
+
+  for (const edge of edges) {
+    if (edge.fromId && edge.toId) {
+      link(edge.fromId, edge.toId);
+    }
+  }
+  for (const n of nodes) {
+    if (n.parentId) {
+      link(n.id, n.parentId);
+    }
+  }
+
+  const visited = new Set<string>([targetNodeId]);
+  const queue: string[] = [targetNodeId];
+  while (queue.length > 0) {
+    const curr = queue.shift()!;
+    for (const next of adj.get(curr) ?? []) {
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+
+  const reachableNodes = nodes.filter((n) => visited.has(n.id));
+  return collectNumericBoardParameters(reachableNodes);
+}
+
+export function resolveParameterNumericValue(
+  param: CardParameterItem,
+  scopedVariables: ScopedStateVariable[],
+  numericParameters: NumericFormulaSymbol[],
+): number {
+  if (param.valueMode === 'formula' && param.formula?.trim()) {
+    const res = evaluateNumberFormula(
+      param.formula,
+      scopedVariables,
+      numericParameters,
+    );
+    if (res.ok && typeof res.value === 'number' && Number.isFinite(res.value)) {
+      return res.value;
+    }
+  }
+  return Number.isFinite(param.value) ? param.value : 0;
+}
+
+/**
+ * Resolves any `fx` formula parameters on a Challenge or Action card against
+ * the current live Properties & board Parameters so physics/gameplay react dynamically!
+ */
+export function resolveNodeParametersWithFormulas(
+  node: BoardNode,
+  scopedVariables: ScopedStateVariable[],
+  numericParameters: NumericFormulaSymbol[],
+): BoardNode {
+  const resolveList = (list?: CardParameterItem[]): CardParameterItem[] | undefined => {
+    if (!list) return undefined;
+    let changed = false;
+    const next = list.map((p) => {
+      if (p.valueMode === 'formula' && p.formula?.trim()) {
+        const val = resolveParameterNumericValue(p, scopedVariables, numericParameters);
+        if (val !== p.value) changed = true;
+        return { ...p, value: val };
+      }
+      return p;
+    });
+    return changed ? next : list;
+  };
+
+  let fieldsChanged = false;
+  let nextFields = node.fields;
+
+  if (node.fields.relatedParameters) {
+    const resolved = resolveList(node.fields.relatedParameters);
+    if (resolved !== node.fields.relatedParameters) {
+      nextFields = { ...nextFields, relatedParameters: resolved };
+      fieldsChanged = true;
+    }
+  }
+
+  if (node.fields.actionBehavior?.parameters) {
+    const resolved = resolveList(node.fields.actionBehavior.parameters);
+    if (resolved !== node.fields.actionBehavior.parameters) {
+      nextFields = {
+        ...nextFields,
+        actionBehavior: { ...node.fields.actionBehavior, parameters: resolved },
+        relatedParameters: resolved,
+      };
+      fieldsChanged = true;
+    }
+  }
+
+  if (node.fields.relatedBehaviors) {
+    let behChanged = false;
+    const nextBehs = node.fields.relatedBehaviors.map((beh) => {
+      if (!beh.parameters) return beh;
+      const resolved = resolveList(beh.parameters);
+      if (resolved !== beh.parameters) {
+        behChanged = true;
+        return { ...beh, parameters: resolved };
+      }
+      return beh;
+    });
+    if (behChanged) {
+      nextFields = {
+        ...nextFields,
+        relatedBehaviors: nextBehs,
+        relatedBehavior: nextBehs.find((b) => b.enabled !== false) ?? nextBehs[0] ?? null,
+      };
+      fieldsChanged = true;
+    }
+  } else if (node.fields.relatedBehavior?.parameters) {
+    const resolved = resolveList(node.fields.relatedBehavior.parameters);
+    if (resolved !== node.fields.relatedBehavior.parameters) {
+      nextFields = {
+        ...nextFields,
+        relatedBehavior: { ...node.fields.relatedBehavior, parameters: resolved },
+      };
+      fieldsChanged = true;
+    }
+  }
+
+  return fieldsChanged ? { ...node, fields: nextFields } : node;
 }
 
 /**
@@ -947,15 +1099,6 @@ export function resolveDialogueContent(node: BoardNode): {
 
 export type ChallengeDirection = 'left' | 'right' | 'down' | 'up' | 'patrol' | 'static';
 
-function matchChallengeDirection(text: string): ChallengeDirection | undefined {
-  if (/来回|左右|往返|巡逻|摆动|摇摆|back\s*and\s*forth|patrol|oscillat|swing/.test(text)) return 'patrol';
-  if (text === '右' || text === 'r' || /从左[往向到至]右|向右|往右|朝右|右移|右边|右侧|右方|\bright(?:ward|wards)?\b/.test(text)) return 'right';
-  if (text === '上' || text === 'u' || /从下[往向到至]上|向上|往上|朝上|上移|上方|上边|升起|上升|飞起|冒出|\bup(?:ward|wards)?\b|\bris(?:e|ing)\b|ascend/.test(text)) return 'up';
-  if (text === '下' || text === 'd' || /从上[往向到至]下|向下|往下|朝下|下移|下方|下边|掉落|落下|掉下|下落|坠落|砸下|从天|天降|\bdown(?:ward|wards)?\b|\bfall(?:ing)?\b|\bdrop(?:ping)?\b|descend/.test(text)) return 'down';
-  if (text === '左' || text === 'l' || /从右[往向到至]左|向左|往左|朝左|左移|左边|左侧|左方|\bleft(?:ward|wards)?\b|靠近|接近|追|逼近|toward|approach|chase/.test(text)) return 'left';
-  if (/静止|不动|固定|原地|隐藏|存在|stationary|still|static|fixed|hidden|in\s+place/.test(text)) return 'static';
-}
-
 export function resolveChallengeConfig(node: BoardNode): {
   pattern: ChallengePattern;
   direction: ChallengeDirection;
@@ -964,6 +1107,14 @@ export function resolveChallengeConfig(node: BoardNode): {
   visual: ChallengeVisual;
   bounces: boolean;
   rotates: boolean;
+  fires: boolean;
+  fireDirection: ChallengeDirection;
+  projectileSpeed: number;
+  fireIntervalSec: number;
+  bounceHeight: number;
+  flyHeight: number;
+  gravityMultiplier: number;
+  spawning: ChallengeSpawningConfig;
   isSceneOnly: boolean;
 } {
   const inferred = inferCardFieldsFromText('challenge', node.note, 'en', {
@@ -974,34 +1125,138 @@ export function resolveChallengeConfig(node: BoardNode): {
   const speed = node.fields.challengeSpeed ?? inferred.challengeSpeed ?? 'normal';
   const visual = node.fields.challengeVisual ?? inferred.challengeVisual ?? 'spark';
 
-  // Prefer explicit relatedBehavior (whether manually tuned bottom-up or auto-inferred)
-  const behavior =
-    node.fields.relatedBehavior !== undefined
-      ? node.fields.relatedBehavior
-      : inferred.relatedBehavior;
+  // Resolve all configured behaviors (multi-behavior list or legacy single behavior)
+  // and filter strictly to behaviors whose Enabled Status is ON.
+  const allBehaviors = resolveChallengeBehaviors(node, 'en', inferred);
+  const enabledBehaviors = allBehaviors.filter((beh) => beh.enabled !== false);
 
-  const isSceneTemplate =
-    node.promptInput?.mode !== 'custom' &&
-    node.promptInput?.challengeTemplate === 'scene-limit';
+  const isFiringBehavior = (beh: ChallengeBehaviorConfig): boolean => {
+    const txt =
+      beh.mode === 'custom'
+        ? (beh.customText ?? '').trim().toLowerCase()
+        : `${beh.action ?? ''} ${beh.customText ?? ''}`.trim().toLowerCase();
+    return /射|发射|开火|吐|喷|火球|激光|炮|攻击|shoot|fire|spit|launch|blast|laser/.test(
+      txt,
+    );
+  };
 
-  const behaviorDirField =
-    behavior && behavior.mode !== 'custom' ? (behavior.direction ?? '').trim().toLowerCase() : '';
-  const behaviorText = behavior
-    ? behavior.mode === 'custom'
-      ? (behavior.customText ?? '').trim()
-      : `${behavior.direction ?? ''} ${behavior.action ?? ''}`.trim()
-    : '';
-  const fallbackText =
-    node.promptInput?.mode !== 'custom'
-      ? (isSceneTemplate
-          ? node.promptInput?.sceneLimit ?? ''
-          : node.promptInput?.obstacleAction ?? '') || node.note
-      : node.note;
-  const dirSource = (behaviorText || fallbackText).toLowerCase();
+  const parseBehaviorDirection = (
+    beh: ChallengeBehaviorConfig,
+  ): ChallengeDirection | null => {
+    const dirField =
+      beh.mode !== 'custom' ? (beh.direction ?? '').trim().toLowerCase() : '';
+    const text =
+      beh.mode === 'custom'
+        ? (beh.customText ?? '').trim().toLowerCase()
+        : `${beh.direction ?? ''} ${beh.action ?? ''}`.trim().toLowerCase();
+    if (dirField === 'right' || dirField === 'left' || dirField === 'up' || dirField === 'down' || dirField === 'patrol' || dirField === 'static') return dirField;
+    if (!text) return null;
+    if (/来回|左右|往返|巡逻|摆动|摇摆|back\s*and\s*forth|patrol|oscillat|swing/.test(text)) {
+      return 'patrol';
+    }
+    if (
+      dirField === '右' ||
+      dirField === 'r' ||
+      /从左[往向到至]右|向右|往右|朝右|右移|右边|右侧|右方|\bright(?:ward|wards)?\b/.test(text)
+    ) {
+      return 'right';
+    }
+    if (
+      dirField === '上' ||
+      dirField === 'u' ||
+      /从下[往向到至]上|向上|往上|朝上|上移|上方|上边|升起|上升|飞起|冒出|\bup(?:ward|wards)?\b|\bris(?:e|ing)\b|ascend/.test(
+        text,
+      )
+    ) {
+      return 'up';
+    }
+    if (
+      dirField === '下' ||
+      dirField === 'd' ||
+      /从上[往向到至]下|向下|往下|朝下|下移|下方|下边|掉落|落下|掉下|下落|坠落|砸下|从天|天降|\bdown(?:ward|wards)?\b|\bfall(?:ing)?\b|\bdrop(?:ping)?\b|descend/.test(
+        text,
+      )
+    ) {
+      return 'down';
+    }
+    if (
+      dirField === '左' ||
+      dirField === 'l' ||
+      /从右[往向到至]左|向左|往左|朝左|左移|左边|左侧|左方|\bleft(?:ward|wards)?\b|靠近|接近|追|逼近|toward|approach|chase/.test(
+        text,
+      )
+    ) {
+      return 'left';
+    }
+    if (/静止|不动|固定|原地|隐藏|存在|stationary|still|static|fixed|hidden|in\s+place/.test(text)) {
+      return 'static';
+    }
+    return null;
+  };
 
-  const direction: ChallengeDirection = behavior === null || (isSceneTemplate && !behaviorText)
-    ? 'static'
-    : matchChallengeDirection(behaviorDirField) ?? matchChallengeDirection(dirSource) ?? (basePattern === 'falling-hazard' ? 'down' : 'left');
+  let direction: ChallengeDirection;
+  let combinedEnabledText = '';
+  let activeParams: CardParameterItem[] = [];
+  let fires = false;
+  let fireDirection: ChallengeDirection = 'left';
+
+  if (enabledBehaviors.length === 0) {
+    // All behaviors are Off (or removed): keep obstacle stationary/inactive while preserving saved data
+    direction = 'static';
+  } else {
+    combinedEnabledText = enabledBehaviors
+      .map((beh) =>
+        beh.mode === 'custom'
+          ? (beh.customText ?? '').trim()
+          : `${beh.direction ?? ''} ${beh.action ?? ''}`.trim(),
+      )
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+
+    const firingBehaviors = enabledBehaviors.filter(isFiringBehavior);
+    const movementBehaviors = enabledBehaviors.filter((beh) => !isFiringBehavior(beh));
+    fires = firingBehaviors.length > 0;
+    if (fires) {
+      const latestFireBeh = firingBehaviors[firingBehaviors.length - 1];
+      const parsedFireDir = parseBehaviorDirection(latestFireBeh);
+      fireDirection =
+        parsedFireDir && parsedFireDir !== 'static' ? parsedFireDir : 'left';
+    }
+
+    // Prefer the most recently added non-static movement behavior (so Outcome -> New Behavior overrides cleanly!)
+    const parsedMoveDirs = [...movementBehaviors]
+      .reverse()
+      .map((beh) => parseBehaviorDirection(beh))
+      .filter((d): d is ChallengeDirection => d !== null);
+    const primaryMovingDir = parsedMoveDirs.find((d) => d !== 'static');
+
+    if (primaryMovingDir) {
+      direction = primaryMovingDir;
+    } else if (parsedMoveDirs.includes('static')) {
+      direction = 'static';
+    } else if (fires && movementBehaviors.length === 0) {
+      // Pure firing object (e.g. cannon / turret firing) stays positioned on stage while shooting projectiles!
+      direction = 'static';
+    } else if (basePattern === 'falling-hazard') {
+      direction = 'down';
+    } else {
+      direction = 'left';
+    }
+
+    // Merge parameters across all enabled behaviors (newest first so newly added behavior params take precedence)
+    for (const beh of [...enabledBehaviors].reverse()) {
+      if (beh.parameters && beh.parameters.length > 0) {
+        activeParams.push(...beh.parameters);
+      }
+    }
+    if (activeParams.length === 0 && node.fields.relatedBehaviors === undefined) {
+      activeParams =
+        node.fields.relatedParameters !== undefined
+          ? node.fields.relatedParameters
+          : inferred.relatedParameters ?? [];
+    }
+  }
 
   const pattern: ChallengePattern =
     basePattern === 'collectible'
@@ -1010,22 +1265,107 @@ export function resolveChallengeConfig(node: BoardNode): {
         ? 'falling-hazard'
         : 'ground-hazard';
 
-  // Sync speedMultiplier with relatedParameters "Move Speed" if edited
-  const moveParam = (node.fields.relatedParameters ?? []).find((p) =>
-    /speed|速度/i.test(p.name),
+  // Sync speedMultiplier with active behavior Speed parameter if edited (exclude projectile speed)
+  const moveParam = activeParams.find(
+    (p) =>
+      p.id === 'auto-move-speed' ||
+      (/speed|速度/i.test(p.name) &&
+        p.id !== 'auto-projectile-speed' &&
+        !/弹幕|发射|projectile|bullet/i.test(p.name)),
   );
   const speedMultiplier =
-    moveParam && Number.isFinite(moveParam.value) && moveParam.value > 0
-      ? Math.max(0.35, Math.min(2.6, moveParam.value / 3))
-      : speed === 'fast'
-        ? 1.42
-        : speed === 'slow'
-          ? 0.68
-          : 1.0;
+    enabledBehaviors.length === 0
+      ? 1.0
+      : moveParam && Number.isFinite(moveParam.value) && moveParam.value > 0
+        ? Math.max(0.35, Math.min(2.6, moveParam.value / 3))
+        : speed === 'fast'
+          ? 1.42
+          : speed === 'slow'
+            ? 0.68
+            : 1.0;
 
-  const bounces = /弹|跳|跃|bounce|hop|jump/i.test(dirSource);
-  const rotates = /滚|转|旋|roll|spin|rotate/i.test(dirSource);
-  const isSceneOnly = isSceneTemplate && direction === 'static';
+  const projSpeedParam = activeParams.find(
+    (p) =>
+      p.id === 'auto-projectile-speed' ||
+      /弹幕速度|发射速度|projectile\s*speed|bullet\s*speed/i.test(p.name),
+  );
+  const projectileSpeed =
+    projSpeedParam && Number.isFinite(projSpeedParam.value) && projSpeedParam.value > 0
+      ? Math.max(1, Math.min(20, projSpeedParam.value))
+      : 5;
+
+  const fireIntervalParam = activeParams.find(
+    (p) =>
+      p.id === 'auto-fire-interval' ||
+      /发射间隔|开火间隔|fire\s*interval|cooldown/i.test(p.name),
+  );
+  const fireIntervalSec =
+    fireIntervalParam && Number.isFinite(fireIntervalParam.value) && fireIntervalParam.value >= 0.25
+      ? Math.max(0.25, Math.min(10, fireIntervalParam.value))
+      : 1.8;
+
+  const bounceParam = activeParams.find(
+    (p) => p.id === 'auto-bounce-height' || /弹跳高度|bounce\s*height/i.test(p.name),
+  );
+  const bounceHeight =
+    bounceParam && Number.isFinite(bounceParam.value)
+      ? Math.max(10, Math.min(130, bounceParam.value))
+      : 42;
+
+  const flyParam = activeParams.find(
+    (p) => p.id === 'auto-fly-height' || /飞行高度|fly\s*height/i.test(p.name),
+  );
+  const flyHeight =
+    enabledBehaviors.length === 0
+      ? 0
+      : flyParam && Number.isFinite(flyParam.value)
+        ? Math.max(0, Math.min(130, flyParam.value))
+        : 0;
+
+  const gravityParam = activeParams.find(
+    (p) => p.id === 'auto-gravity' || /重力|gravity/i.test(p.name),
+  );
+  const gravityMultiplier =
+    enabledBehaviors.length === 0
+      ? 1
+      : gravityParam && Number.isFinite(gravityParam.value) && gravityParam.value > 0
+        ? Math.max(0.2, Math.min(3, gravityParam.value))
+        : 1;
+
+  const rawSpawning =
+    node.fields.challengeSpawning ??
+    inferred.challengeSpawning ??
+    createDefaultChallengeSpawning();
+  const freq = rawSpawning.frequency === 'once' ? 'once' : 'interval';
+  const spawning: ChallengeSpawningConfig = {
+    frequency: freq,
+    intervalSec:
+      typeof rawSpawning.intervalSec === 'number' &&
+      Number.isFinite(rawSpawning.intervalSec) &&
+      rawSpawning.intervalSec >= 0.3
+        ? rawSpawning.intervalSec
+        : 2,
+    spawnCount:
+      typeof rawSpawning.spawnCount === 'number' &&
+      Number.isFinite(rawSpawning.spawnCount) &&
+      rawSpawning.spawnCount >= 1
+        ? Math.round(rawSpawning.spawnCount)
+        : 1,
+    maxAlive:
+      typeof rawSpawning.maxAlive === 'number' &&
+      Number.isFinite(rawSpawning.maxAlive) &&
+      rawSpawning.maxAlive >= 1
+        ? Math.round(rawSpawning.maxAlive)
+        : freq === 'once'
+          ? 1
+          : 3,
+  };
+
+  const bounces =
+    enabledBehaviors.length > 0 && /弹|跳|跃|bounce|hop|jump/i.test(combinedEnabledText);
+  const rotates =
+    enabledBehaviors.length > 0 && /滚|转|旋|roll|spin|rotate/i.test(combinedEnabledText);
+  const isSceneOnly = false;
 
   return {
     pattern,
@@ -1035,6 +1375,14 @@ export function resolveChallengeConfig(node: BoardNode): {
     visual,
     bounces,
     rotates,
+    fires,
+    fireDirection,
+    projectileSpeed,
+    fireIntervalSec,
+    bounceHeight,
+    flyHeight,
+    gravityMultiplier,
+    spawning,
     isSceneOnly,
   };
 }
@@ -1081,10 +1429,50 @@ export function resolveChallengeTimeLimitSec(
   return checksTimeUp ? 10 : null;
 }
 
+export type ActionDirection =
+  | 'up'
+  | 'down'
+  | 'left'
+  | 'right'
+  | 'patrol'
+  | 'toward-target'
+  | 'static';
+
+export function parseActionDirection(rawDirection?: string): ActionDirection {
+  const s = (rawDirection ?? '').trim().toLowerCase();
+  if (!s) return 'right';
+  if (/来回|左右|往返|摆动|back\s*and\s*forth|patrol|oscillat/.test(s)) return 'patrol';
+  if (/朝向目标|朝向敌人|瞄准|toward\s*(?:target|enemy)|aim/.test(s)) return 'toward-target';
+  if (/原地|静止|不动|in\s+place|stationary|static|fixed/.test(s)) return 'static';
+  if (s === '左' || s === 'l' || /向左|往左|朝左|左移|后退|\bleft(?:ward|wards)?\b|\bback(?:ward)?\b/.test(s)) {
+    return 'left';
+  }
+  if (s === '右' || s === 'r' || /向右|往右|朝右|右移|前进|\bright(?:ward|wards)?\b|\bforward\b/.test(s)) {
+    return 'right';
+  }
+  if (s === '上' || s === 'u' || /向上|往上|朝上|上移|上升|\bup(?:ward|wards)?\b/.test(s)) {
+    return 'up';
+  }
+  if (s === '下' || s === 'd' || /向下|往下|朝下|下移|下落|\bdown(?:ward|wards)?\b/.test(s)) {
+    return 'down';
+  }
+  return 'right';
+}
+
 export function resolveActionControl(node: BoardNode): ActionControlConfig {
+  if (node.fields.actionControl) return node.fields.actionControl;
+  if (
+    node.fields.actionCategory === 'object-interaction' ||
+    node.fields.actionCategory === 'dialogue-choice'
+  ) {
+    return {
+      device: 'mouse',
+      input: 'Left Button',
+      interactionType: 'press',
+    };
+  }
   const inferred = inferCardFieldsFromText('action', node.note).actionControl;
-  const control = node.fields.actionControl ?? inferred;
-  if (control) return control;
+  if (inferred) return inferred;
   return {
     device: 'keyboard',
     input: node.fields.keyBinding || 'Space',
@@ -1092,19 +1480,79 @@ export function resolveActionControl(node: BoardNode): ActionControlConfig {
   };
 }
 
+/**
+ * Resolves Action execution config STRICTLY from the detail card (`actionBehavior` + `actionControl`),
+ * falling back to inferred defaults only when the detail card has not been explicitly configured yet.
+ */
 export function resolveActionConfig(node: BoardNode): {
+  category: ActionCategoryMode;
+  kind: ActionExecutionKind;
   mechanic: ActionMechanic;
+  direction: ActionDirection;
+  enabled: boolean;
+  actionLabel: string;
+  parameters: CardParameterItem[];
   keyBinding: string;
   control: ActionControlConfig;
+  objectInteraction?: ActionObjectInteractionConfig;
+  dialogueChoice?: ActionDialogueChoiceConfig;
 } {
-  const inferred = inferCardFieldsFromText('action', node.note);
-  const mechanic = node.fields.actionMechanic ?? inferred.actionMechanic ?? 'jump';
+  const category: ActionCategoryMode =
+    node.fields.actionCategory ?? 'character-behavior';
+  const inferred = inferCardFieldsFromText('action', node.note, 'en', {
+    promptInput: node.promptInput,
+  });
+  const behavior = resolveActionBehavior(node, 'en', inferred);
+  const kind: ActionExecutionKind = parseActionExecutionKind(behavior.action);
+  const mechanic: ActionMechanic = node.fields.actionBehavior
+    ? actionKindToMechanic(kind)
+    : (node.fields.actionMechanic ?? actionKindToMechanic(kind));
+  const direction: ActionDirection = parseActionDirection(behavior.direction);
+  const enabled =
+    category === 'character-behavior' ? behavior.enabled !== false : true;
+  const parameters = behavior.parameters ?? node.fields.relatedParameters ?? [];
   const control = resolveActionControl(node);
   const keyBinding =
-    node.fields.actionControl !== undefined
+    node.fields.actionControl !== undefined ||
+    category === 'object-interaction' ||
+    category === 'dialogue-choice'
       ? formatActionControlKey(control)
       : (node.fields.keyBinding ?? inferred.keyBinding ?? 'Space');
-  return { mechanic, keyBinding, control };
+  const objectInteraction = node.fields.actionObjectInteraction;
+  const dialogueChoice = node.fields.actionDialogueChoice;
+
+  let actionLabel = behavior.action;
+  if (category === 'object-interaction') {
+    const itype = control.interactionType;
+    actionLabel =
+      itype === 'press' && control.device === 'mouse'
+        ? 'Click'
+        : itype === 'double-click'
+          ? 'Double click'
+          : `${itype.charAt(0).toUpperCase()}${itype.slice(1)}`;
+  } else if (category === 'dialogue-choice') {
+    const code = dialogueChoice?.choiceCode?.trim();
+    const txt = dialogueChoice?.choiceText?.trim();
+    actionLabel = code
+      ? txt
+        ? `${code} · ${txt}`
+        : code
+      : node.note.trim() || 'Choice';
+  }
+
+  return {
+    category,
+    kind,
+    mechanic,
+    direction,
+    enabled,
+    actionLabel,
+    parameters,
+    keyBinding,
+    control,
+    objectInteraction,
+    dialogueChoice,
+  };
 }
 
 export function resolveOutcomeConfig(node: BoardNode): {
@@ -1126,15 +1574,13 @@ export function findStartNodeId(
   nodes: BoardNode[],
   edges: BoardEdge[],
 ): string | null {
-  const playable = getPlayableNodes(nodes);
+  const playable = getPlayableNodes(nodes).filter((n) => n.kind !== 'flow-control');
   if (playable.length === 0) return null;
 
   const allNodeMap = new Map(nodes.map((n) => [n.id, n]));
   const playableIds = new Set(playable.map((n) => n.id));
-  const connected = getConnectedPlayableNodeIds(nodes, edges);
-  const eligible = playable.filter((n) => connected.has(n.id));
-  const topLevel = eligible.filter((n) => !n.parentId || !playableIds.has(n.parentId));
-  const scopeNodes = topLevel.length > 0 ? topLevel : eligible;
+  const topLevel = playable.filter((n) => !n.parentId || !playableIds.has(n.parentId));
+  const scopeNodes = topLevel.length > 0 ? topLevel : playable;
 
   const nodeMap = new Map(scopeNodes.map((n) => [n.id, n]));
   const forwardIncoming = new Map<string, number>();
@@ -1151,9 +1597,9 @@ export function findStartNodeId(
     const to = nodeMap.get(edge.toId);
     if (!from || !to) continue;
     if (resolveEdgeType(edge, allNodeMap) === 'association') {
-      if (from.kind === 'challenge' && to.kind === 'action') {
+      if (isActionOwnerKind(from.kind) && to.kind === 'action') {
         associatedActionIds.add(to.id);
-      } else if (from.kind === 'action' && to.kind === 'challenge') {
+      } else if (from.kind === 'action' && isActionOwnerKind(to.kind)) {
         associatedActionIds.add(from.id);
       }
       continue;
@@ -1307,8 +1753,57 @@ export function getEvaluatedOutgoing(
 }
 
 /**
- * Resolves all playable Action cards associated with a given Challenge
- * (either via undirected 'association' links in any direction, or explicit flow edges Challenge -> Action).
+ * Returns directed 'flow' edges pointing into an Action card that act as unlock gates
+ * (e.g. Outcome --(cond)--> Action, Narration --> Action, standalone trigger --> Action).
+ * Excludes legacy Challenge -> Action edges which act as direct bindings.
+ */
+export function getIncomingFlowGateEdgesForAction(
+  actionId: string,
+  nodes: BoardNode[],
+  edges: BoardEdge[],
+): BoardEdge[] {
+  const allNodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const playableMap = new Map(getPlayableNodes(nodes).map((n) => [n.id, n]));
+  return edges.filter((e) => {
+    if (e.toId !== actionId) return false;
+    if (resolveEdgeType(e, allNodeMap) !== 'flow') return false;
+    if (e.fromId === null) return true;
+    const fromNode = playableMap.get(e.fromId);
+    if (!fromNode) return false;
+    if (fromNode.kind === 'challenge') return false;
+    return true;
+  });
+}
+
+/**
+ * Returns true when an Action card is linked to at least one playable Challenge, Narration, or Dialogue
+ * via an undirected 'association' line (in either direction).
+ */
+export function isActionAssociatedWithAnyChallenge(
+  actionId: string,
+  nodes: BoardNode[],
+  edges: BoardEdge[],
+): boolean {
+  const allNodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const playableMap = new Map(getPlayableNodes(nodes).map((n) => [n.id, n]));
+  return edges.some((e) => {
+    if (e.fromId === null) return false;
+    if (resolveEdgeType(e, allNodeMap) !== 'association') return false;
+    if (e.fromId === actionId) {
+      return isActionOwnerKind(playableMap.get(e.toId)?.kind);
+    }
+    if (e.toId === actionId) {
+      return isActionOwnerKind(playableMap.get(e.fromId)?.kind);
+    }
+    return false;
+  });
+}
+
+/**
+ * Resolves all playable Action cards associated with a given owner card (Challenge, Narration, or Dialogue)
+ * via undirected 'association' links in either direction (or legacy Challenge -> Action flow edges).
+ * If an associated Action also has incoming directed flow arrow(s) (e.g. Outcome --(cond)--> Action),
+ * it stays LOCKED until one of those incoming flow arrows fires and unlocks it in `unlockedActionIds`.
  */
 export function getAssociatedActionsForChallenge(
   challengeId: string,
@@ -1318,9 +1813,11 @@ export function getAssociatedActionsForChallenge(
   customFlags: Record<string, boolean>,
   scopedVariables: ScopedStateVariable[] = [],
   runtimeCtx?: PlayRuntimeContext,
+  unlockedActionIds?: Set<string>,
 ): { edge: BoardEdge; target: BoardNode; evaluation: ConditionEvaluation }[] {
   const allNodeMap = new Map(nodes.map((n) => [n.id, n]));
   const playableMap = new Map(getPlayableNodes(nodes).map((n) => [n.id, n]));
+  const ownerNode = playableMap.get(challengeId);
   const result: { edge: BoardEdge; target: BoardNode; evaluation: ConditionEvaluation }[] = [];
   const seenActionIds = new Set<string>();
 
@@ -1335,7 +1832,7 @@ export function getAssociatedActionsForChallenge(
       } else if (edge.toId === challengeId) {
         candidateAction = playableMap.get(edge.fromId);
       }
-    } else if (edge.fromId === challengeId) {
+    } else if (edge.fromId === challengeId && ownerNode?.kind === 'challenge') {
       candidateAction = playableMap.get(edge.toId);
     }
 
@@ -1343,17 +1840,51 @@ export function getAssociatedActionsForChallenge(
     if (seenActionIds.has(candidateAction.id)) continue;
     seenActionIds.add(candidateAction.id);
 
-    result.push({
-      edge,
-      target: candidateAction,
-      evaluation: evaluateEdgeCondition(
+    const incomingGates = getIncomingFlowGateEdgesForAction(
+      candidateAction.id,
+      nodes,
+      edges,
+    );
+    const isLockedByIncomingFlow =
+      incomingGates.length > 0 && !(unlockedActionIds?.has(candidateAction.id));
+
+    let evaluation: ConditionEvaluation;
+    if (isLockedByIncomingFlow) {
+      const gateLabels = incomingGates
+        .map((gateEdge) => {
+          const cond = gateEdge.condition?.trim();
+          if (cond) return cond;
+          if (gateEdge.fromId) {
+            const src = playableMap.get(gateEdge.fromId);
+            if (src) {
+              const label = src.note.trim() || src.title.trim() || src.kind;
+              return label.length > 28 ? `${label.slice(0, 27)}…` : label;
+            }
+          }
+          return 'Locked';
+        })
+        .filter(Boolean);
+      evaluation = {
+        hasCondition: true,
+        passed: false,
+        kind: 'structured',
+        raw: gateLabels.join(' / ') || 'Locked',
+      };
+    } else {
+      evaluation = evaluateEdgeCondition(
         edge.condition,
         stats,
         customFlags,
         scopedVariables,
         edge.conditionGroup,
         runtimeCtx,
-      ),
+      );
+    }
+
+    result.push({
+      edge,
+      target: candidateAction,
+      evaluation,
     });
   }
 

@@ -2,6 +2,7 @@ import type { AssetItem } from '../asset-library/assetLibraryModel';
 import { buildCssFilterString, evaluateDynamicEffects, getOutcomeVisualEffects, getStaticOpacity, isHiddenByEffect, type RunningVisual } from '../asset-library/effects/visualEffectsModel';
 import { backgroundImageBox, editableBackground, getBackgroundImage, type BackgroundImage, type BackgroundPreview } from './stageBackground';
 import type { Scene } from './stageProject';
+import { stageAssetState, type StageAssetChange } from './stageOutcomeRuntime';
 
 const fadeCanvases = new WeakMap<CanvasRenderingContext2D, HTMLCanvasElement>();
 
@@ -19,7 +20,7 @@ export function loadStageImage(url: string | undefined, images: Map<string, HTML
 export function drawSceneBackground(
   ctx: CanvasRenderingContext2D, scene: Scene, pan: number, visibleWidth: number, visibleHeight: number,
   assets: AssetItem[], images: Map<string, HTMLImageElement>, preview?: BackgroundPreview,
-  visuals?: Record<string, RunningVisual>, time = 0,
+  visuals?: Record<string, RunningVisual>, time = 0, changes?: Record<string, StageAssetChange>,
 ) {
   const background = editableBackground(scene);
   const width = Math.min(scene.width, pan + visibleWidth) - pan;
@@ -50,7 +51,9 @@ export function drawSceneBackground(
     }
 
     const asset = assets.find(candidate => candidate.id === item.assetId);
-    const slot = asset && getBackgroundImage(asset);
+    const change = changes?.[item.assetId];
+    const resolved = asset && change && stageAssetState(asset, change);
+    const slot = resolved?.mediaKind !== 'video' && resolved?.mediaUrl ? resolved : asset && getBackgroundImage(asset);
     const image = loadStageImage(slot?.mediaUrl, images);
     const visual = visuals?.[item.assetId];
     const effects = getOutcomeVisualEffects(slot?.visualEffects, visual, time);
@@ -67,8 +70,11 @@ export function drawSceneBackground(
         target.rotate(item.rotation * Math.PI / 180);
         target.translate(-cx, -cy);
       }
-      if (visual && effects !== slot?.visualEffects) {
-        const frame = evaluateDynamicEffects([visual.effect], Math.min(time - visual.start, visual.duration), false);
+      if (effects?.length) {
+        const ownsTiming = visual && effects !== slot?.visualEffects;
+        const frame = ownsTiming
+          ? evaluateDynamicEffects([visual.effect], Math.max(0, Math.min(time - visual.start, visual.duration)), false)
+          : evaluateDynamicEffects(effects, Math.max(0, time - (change?.startedAt ?? 0)), change?.startedAt === undefined);
         const cx = box.x + box.width / 2;
         const cy = box.y + box.height / 2;
         target.globalAlpha *= frame.opacityMul;

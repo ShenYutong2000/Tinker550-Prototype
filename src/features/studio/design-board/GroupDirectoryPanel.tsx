@@ -26,6 +26,7 @@ interface GroupDirectoryPanelProps {
   lang: Language;
   nodes: BoardNode[];
   edges: BoardEdge[];
+  embedded?: boolean;
   onClose: () => void;
   onAddGroup: () => void;
   onUpdateGroupInfo: (id: string, groupCode: string, title: string, note: string) => void;
@@ -44,6 +45,7 @@ export function GroupDirectoryPanel({
   lang,
   nodes,
   edges,
+  embedded = false,
   onClose,
   onAddGroup,
   onUpdateGroupInfo,
@@ -164,13 +166,17 @@ export function GroupDirectoryPanel({
   return (
     <div
       data-board-overlay="true"
-      role="dialog"
-      aria-label={t.groupDirTitle}
+      role={embedded ? undefined : 'dialog'}
+      aria-label={embedded ? undefined : t.groupDirTitle}
       onPointerDown={(e) => e.stopPropagation()}
-      className="absolute top-3 left-3 right-3 bottom-16 z-40 bg-white/98 backdrop-blur-xs rounded-2xl border border-[#CBD5E1] shadow-[0_20px_50px_rgba(20,36,75,0.18)] flex flex-col overflow-hidden pointer-events-auto"
+      className={
+        embedded
+          ? 'flex-1 min-h-0 flex flex-col overflow-hidden'
+          : 'absolute top-16 left-3 right-3 bottom-14 z-40 bg-white/98 backdrop-blur-xs rounded-2xl border border-[#CBD5E1] shadow-[0_20px_50px_rgba(20,36,75,0.18)] flex flex-col overflow-hidden pointer-events-auto'
+      }
     >
       {/* Header Bar */}
-      <div className="px-4 py-3 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+      <div className="px-4 py-2.5 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2.5 shrink-0">
         <div className="min-w-0 flex items-center gap-2">
           <Layers className="w-4 h-4 text-[#334155] shrink-0" aria-hidden="true" />
           <h2 className="font-display text-sm font-bold text-[#14244B] whitespace-nowrap">
@@ -220,15 +226,17 @@ export function GroupDirectoryPanel({
             <span>{t.groupDirAddShort}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={onClose}
-            title={t.groupDirClose}
-            aria-label={t.groupDirClose}
-            className="w-8 h-8 rounded-lg text-[#64748B] hover:text-[#14244B] hover:bg-[#F1F5F9] flex items-center justify-center transition-colors cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4" aria-hidden="true" />
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              onClick={onClose}
+              title={t.groupDirClose}
+              aria-label={t.groupDirClose}
+              className="w-8 h-8 rounded-lg text-[#64748B] hover:text-[#14244B] hover:bg-[#F1F5F9] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          )}
         </div>
       </div>
 

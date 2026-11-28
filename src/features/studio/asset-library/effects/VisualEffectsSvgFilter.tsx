@@ -26,6 +26,7 @@ interface EffectedMediaPreviewProps {
   alt: string;
   effects?: VisualEffectItem[];
   replayNonce?: number;
+  slotOverlay?: React.ReactNode;
 }
 
 /**
@@ -40,6 +41,7 @@ export function EffectedMediaPreview({
   alt,
   effects,
   replayNonce = 0,
+  slotOverlay,
 }: EffectedMediaPreviewProps) {
   const effCopy = COPY[lang].studio.assets.editor.effects;
 
@@ -187,38 +189,42 @@ export function EffectedMediaPreview({
 
   return (
     <div className="relative h-44 flex items-center justify-center p-3 overflow-hidden">
-      <div
-        style={{
-          opacity: computedOpacity,
-          filter: cssFilter,
-          transform: computedTransform,
-        }}
-        className="max-h-full max-w-full flex items-center justify-center will-change-transform"
-      >
-        {mediaKind === 'video' ? (
-          <video
-            src={mediaUrl}
-            controls
-            muted
-            loop
-            playsInline
-            style={pixelSize ? { imageRendering: 'pixelated' } : undefined}
-            className="max-h-36 max-w-full rounded-lg object-contain"
-          />
-        ) : pixelSize && !pixelCanvasFailed ? (
-          <canvas
-            ref={pixelCanvasRef}
-            aria-label={alt}
-            className="max-h-36 max-w-full rounded-xl object-contain"
-          />
-        ) : (
-          <img
-            src={mediaUrl}
-            alt={alt}
-            referrerPolicy="no-referrer"
-            className="max-h-36 max-w-full rounded-xl object-contain"
-          />
-        )}
+      <div className="relative inline-flex items-center justify-center max-h-full max-w-full">
+        <div
+          style={{
+            opacity: computedOpacity,
+            filter: cssFilter,
+            transform: computedTransform,
+          }}
+          className="max-h-full max-w-full flex items-center justify-center will-change-transform"
+        >
+          {mediaKind === 'video' ? (
+            <video
+              src={mediaUrl}
+              controls
+              muted
+              loop
+              playsInline
+              style={pixelSize ? { imageRendering: 'pixelated' } : undefined}
+              className="max-h-36 max-w-full rounded-lg object-contain"
+            />
+          ) : pixelSize && !pixelCanvasFailed ? (
+            <canvas
+              ref={pixelCanvasRef}
+              aria-label={alt}
+              className="max-h-36 max-w-full rounded-xl object-contain"
+            />
+          ) : (
+            <img
+              src={mediaUrl}
+              alt={alt}
+              draggable={false}
+              referrerPolicy="no-referrer"
+              className="h-36 w-auto max-w-full rounded-xl object-contain select-none"
+            />
+          )}
+        </div>
+        {slotOverlay}
       </div>
 
       {/* Ghosted indicator when Visibility is set to Hide */}

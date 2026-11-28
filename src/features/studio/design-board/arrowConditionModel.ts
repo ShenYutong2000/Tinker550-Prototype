@@ -11,6 +11,8 @@ export type ActionCategoryKey =
   | 'shoot_attack'
   | 'shield_block'
   | 'drag'
+  | 'hover_interact'
+  | 'click_interact'
   | 'crouch'
   | 'dash_dodge'
   | 'move'
@@ -18,9 +20,7 @@ export type ActionCategoryKey =
 
 export type EventGroupId =
   | 'touch_interact'
-  | 'move_position'
-  | 'start_finish'
-  | 'change_progress';
+  | 'move_position';
 
 export type EventTargetMode = 'none' | 'optional' | 'required' | 'distance_target';
 
@@ -42,10 +42,12 @@ export interface EventSpec {
   labelZh: string;
   verbEn: string;
   verbZh: string;
+  descEn: string;
+  descZh: string;
   subjectRole: EventSubjectRole;
   targetMode: EventTargetMode;
   targetRole?: EventTargetRole;
-  /** All 14 core events run automatically in Play 2D stage */
+  /** All core events run automatically in Play 2D stage */
   runtimeMode: 'auto';
   /** Optional preposition rendered before Target B in English summary (e.g. "on", "by") */
   prepEn?: string;
@@ -96,6 +98,7 @@ export interface PropertyConditionClause {
   literalValue?: string;
   comparePropertyId?: string;
   formulaExpression?: string;
+  formulaVariableIds?: string[];
 }
 
 export type EdgeConditionClause = EventConditionClause | PropertyConditionClause;
@@ -110,7 +113,7 @@ export function createConditionClauseId(): string {
 }
 
 // ---------------------------------------------------------------------------
-// 4 Core Event Categories — 14 Concise, 100% Engine-Backed Events
+// 2 Core Event Categories — 7 Mutually Exclusive, 100% Engine-Backed Events
 // ---------------------------------------------------------------------------
 
 export const EVENT_GROUP_META: Record<
@@ -119,79 +122,61 @@ export const EVENT_GROUP_META: Record<
 > = {
   touch_interact: {
     code: 'A',
-    labelEn: 'A. Touch & Interact',
+    labelEn: 'A. Contact & Interact',
     labelZh: 'A. 接触与互动',
   },
   move_position: {
     code: 'B',
-    labelEn: 'B. Move & Position',
-    labelZh: 'B. 移动与位置',
-  },
-  start_finish: {
-    code: 'C',
-    labelEn: 'C. Action & Spawn',
-    labelZh: 'C. 动作与生成',
-  },
-  change_progress: {
-    code: 'D',
-    labelEn: 'D. Collect & Timer',
-    labelZh: 'D. 收集与限时',
+    labelEn: 'B. Dodge & Landing',
+    labelZh: 'B. 躲避与落地',
   },
 };
 
 export const EVENT_CATALOG: readonly EventSpec[] = [
-  // A. Touch & Interact (5)
   {
     id: 'touches',
     group: 'touch_interact',
     labelEn: 'Touches',
-    labelZh: '接触 / 碰撞',
+    labelZh: '碰到 / 接触',
     verbEn: 'touches',
     verbZh: '碰到了',
+    descEn: 'When two characters or objects physically touch or bump into each other (e.g. hitting a hazard or picking up a coin).',
+    descZh: '两个角色或物体发生直接身体接触时触发（如撞到障碍物、碰到金币或道具）。',
     subjectRole: 'char_item',
     targetMode: 'required',
     targetRole: 'char_item',
     runtimeMode: 'auto',
-    keywords: ['touch', 'collide', 'overlap', 'reach', '接触', '碰到', '碰撞', '重叠', '到达'],
+    keywords: ['touch', 'collide', 'overlap', 'reach', 'collect', '接触', '碰到', '碰撞', '收集'],
   },
   {
     id: 'hits',
     group: 'touch_interact',
-    labelEn: 'Hits',
-    labelZh: '击中 / 撞击',
+    labelEn: 'Attack Hits',
+    labelZh: '攻击击中',
     verbEn: 'hits',
     verbZh: '击中了',
+    descEn: 'When a fired projectile or ranged attack from A hits target B.',
+    descZh: '当 A 发射的子弹、火球或远程攻击命中目标 B 时触发。',
     subjectRole: 'char_item',
     targetMode: 'required',
     targetRole: 'char_item',
     runtimeMode: 'auto',
-    keywords: ['hit', 'strike', 'impact', 'attack', '命中', '击中', '撞击', '打中'],
+    keywords: ['hit', 'strike', 'shoot', 'fire', 'projectile', 'attack', '命中', '击中', '打中', '发射'],
   },
   {
     id: 'blocks',
     group: 'touch_interact',
     labelEn: 'Blocks',
-    labelZh: '格挡成功',
+    labelZh: '格挡住',
     verbEn: 'blocks',
     verbZh: '挡住了',
+    descEn: 'When your character shields and successfully blocks an incoming object or attack.',
+    descZh: '当角色开启护盾/格挡状态，并成功挡住来袭物体或攻击时触发。',
     subjectRole: 'char_only',
     targetMode: 'optional',
     targetRole: 'char_item',
     runtimeMode: 'auto',
     keywords: ['block', 'shield', 'parry', 'defend', '格挡', '挡住', '护盾'],
-  },
-  {
-    id: 'avoids',
-    group: 'touch_interact',
-    labelEn: 'Avoids',
-    labelZh: '成功躲过',
-    verbEn: 'avoids',
-    verbZh: '躲过了',
-    subjectRole: 'char_only',
-    targetMode: 'optional',
-    targetRole: 'char_item',
-    runtimeMode: 'auto',
-    keywords: ['avoid', 'dodge', 'evade', 'dash', '躲过', '闪避', '躲开'],
   },
   {
     id: 'is_clicked',
@@ -200,13 +185,59 @@ export const EVENT_CATALOG: readonly EventSpec[] = [
     labelZh: '被点击',
     verbEn: 'is clicked',
     verbZh: '被点击',
+    descEn: 'When the player clicks this character, object, UI element, or dialogue choice.',
+    descZh: '当玩家用鼠标点击这个角色、物品、界面元素或对话选项时触发。',
     subjectRole: 'char_item_ui',
     targetMode: 'none',
     runtimeMode: 'auto',
     keywords: ['click', 'tap', 'select', 'press', '点击', '选中', '按下'],
   },
+  {
+    id: 'is_hovered',
+    group: 'touch_interact',
+    labelEn: 'Is Hovered',
+    labelZh: '被悬停',
+    verbEn: 'is hovered',
+    verbZh: '被鼠标悬停',
+    descEn: 'When the player moves the mouse cursor over this character, object, or UI element.',
+    descZh: '当玩家把鼠标指针移到这个角色、物品或界面元素上方悬停时触发。',
+    subjectRole: 'char_item_ui',
+    targetMode: 'none',
+    runtimeMode: 'auto',
+    keywords: ['hover', 'mouseover', 'pointer', '悬停', '悬浮', '鼠标移到'],
+  },
+  {
+    id: 'avoids',
+    group: 'move_position',
+    labelEn: 'Dodges',
+    labelZh: '成功躲过',
+    verbEn: 'dodges',
+    verbZh: '成功躲过了',
+    descEn: 'When an obstacle passes by your character without touching it (via jump, dash, crouch, or move).',
+    descZh: '当角色通过跳跃、冲刺、下蹲或走位，让障碍物经过身边且没有碰到时触发。',
+    subjectRole: 'char_only',
+    targetMode: 'optional',
+    targetRole: 'char_item',
+    runtimeMode: 'auto',
+    keywords: ['avoid', 'dodge', 'evade', 'pass', 'dash', 'jump', '躲过', '闪避', '越过', '躲开'],
+  },
+  {
+    id: 'lands',
+    group: 'move_position',
+    labelEn: 'Lands',
+    labelZh: '落地',
+    verbEn: 'lands',
+    verbZh: '落地',
+    descEn: 'When a jumping character or falling/bouncing object touches back down on the ground.',
+    descZh: '当跳起的角色或下落/弹跳的物体重新落回地面时触发。',
+    subjectRole: 'char_item',
+    targetMode: 'none',
+    runtimeMode: 'auto',
+    keywords: ['land', 'ground', 'touchdown', 'fall', 'bounce', '落地', '着地', '降落'],
+  },
+];
 
-  // B. Move & Position (4)
+const LEGACY_STAGE_EVENTS = new Map<string, EventSpec>(([
   {
     id: 'jumps',
     group: 'move_position',
@@ -218,21 +249,6 @@ export const EVENT_CATALOG: readonly EventSpec[] = [
     targetMode: 'none',
     runtimeMode: 'auto',
     keywords: ['jump', 'leap', 'hop', '跳', '起跳'],
-  },
-  {
-    id: 'lands',
-    group: 'move_position',
-    labelEn: 'Lands',
-    labelZh: '落地',
-    verbEn: 'lands',
-    verbZh: '落地',
-    subjectRole: 'char_only',
-    targetMode: 'optional',
-    targetRole: 'item_only',
-    prepEn: 'on',
-    prepZh: '在',
-    runtimeMode: 'auto',
-    keywords: ['land', 'ground', 'touchdown', '落地', '降落'],
   },
   {
     id: 'enters_zone',
@@ -271,11 +287,9 @@ export const EVENT_CATALOG: readonly EventSpec[] = [
     runtimeMode: 'auto',
     keywords: ['leave', 'exit', 'out of bounds', 'offscreen', '离开画面', '出界', '飞出'],
   },
-
-  // C. Action & Spawn (3)
   {
     id: 'fires',
-    group: 'start_finish',
+    group: 'move_position',
     labelEn: 'Fires',
     labelZh: '发射',
     verbEn: 'fires',
@@ -288,7 +302,7 @@ export const EVENT_CATALOG: readonly EventSpec[] = [
   },
   {
     id: 'appears',
-    group: 'start_finish',
+    group: 'move_position',
     labelEn: 'Appears',
     labelZh: '出现 / 生成',
     verbEn: 'appears',
@@ -300,7 +314,7 @@ export const EVENT_CATALOG: readonly EventSpec[] = [
   },
   {
     id: 'disappears',
-    group: 'start_finish',
+    group: 'move_position',
     labelEn: 'Disappears',
     labelZh: '消失 / 移除',
     verbEn: 'disappears',
@@ -310,11 +324,9 @@ export const EVENT_CATALOG: readonly EventSpec[] = [
     runtimeMode: 'auto',
     keywords: ['disappear', 'remove', 'destroy', '消失', '移除', '销毁'],
   },
-
-  // D. Collect & Timer (2)
   {
     id: 'is_collected',
-    group: 'change_progress',
+    group: 'move_position',
     labelEn: 'Is Collected',
     labelZh: '被收集',
     verbEn: 'is collected',
@@ -329,7 +341,7 @@ export const EVENT_CATALOG: readonly EventSpec[] = [
   },
   {
     id: 'time_up',
-    group: 'change_progress',
+    group: 'move_position',
     labelEn: 'Time Up',
     labelZh: '计时结束',
     verbEn: 'time is up',
@@ -339,7 +351,7 @@ export const EVENT_CATALOG: readonly EventSpec[] = [
     runtimeMode: 'auto',
     keywords: ['time', 'timer', 'countdown', 'timeout', 'limit', '计时', '倒计时', '时间到', '限时'],
   },
-];
+] satisfies Omit<EventSpec, "descEn" | "descZh">[]).map(event => [event.id, { descEn: event.labelEn, descZh: event.labelZh, ...event }]));
 
 const LEGACY_EVENT_ALIASES: Record<string, string> = {
   stops_touching: 'touches',
@@ -347,37 +359,45 @@ const LEGACY_EVENT_ALIASES: Record<string, string> = {
   reaches: 'touches',
   is_near: 'touches',
   moves_toward: 'touches',
+  is_collected: 'touches',
   attack_is_blocked: 'blocks',
   shield_is_hit: 'blocks',
   starts_blocking: 'blocks',
-  stops_blocking: 'disappears',
+  stops_blocking: 'blocks',
+  shield_breaks: 'blocks',
   is_clicked_selected: 'is_clicked',
-  starts_jumping: 'jumps',
+  jumps: 'lands',
+  starts_jumping: 'lands',
   starts_falling: 'lands',
   stops_moving: 'lands',
-  starts_moving: 'passes',
+  starts_moving: 'avoids',
   starts_crouching: 'avoids',
   stops_crouching: 'avoids',
   starts_dashing: 'avoids',
   finishes_dashing: 'avoids',
   attack_is_avoided: 'avoids',
-  passes_under: 'passes',
-  is_far_from: 'leaves_stage',
-  moves_away_from: 'leaves_stage',
-  is_above: 'passes',
+  passes: 'avoids',
+  passes_under: 'avoids',
+  is_above: 'avoids',
   is_below: 'touches',
   is_left_of: 'touches',
   is_right_of: 'touches',
-  is_created: 'appears',
-  is_removed: 'disappears',
-  starts_attacking: 'fires',
-  finishes_attacking: 'fires',
-  creates_projectile: 'fires',
-  shield_breaks: 'blocks',
+  leaves_stage: 'avoids',
+  is_far_from: 'avoids',
+  moves_away_from: 'avoids',
+  appears: 'touches',
+  is_created: 'touches',
+  disappears: 'touches',
+  is_removed: 'touches',
+  fires: 'hits',
+  starts_attacking: 'hits',
+  finishes_attacking: 'hits',
+  creates_projectile: 'hits',
+  time_up: 'touches',
 };
 
 export function normalizeEventId(eventId: string): string {
-  return LEGACY_EVENT_ALIASES[eventId] ?? eventId;
+  return LEGACY_STAGE_EVENTS.has(eventId) ? eventId : LEGACY_EVENT_ALIASES[eventId] ?? eventId;
 }
 
 export const EVENT_SPEC_MAP = new Map<string, EventSpec>(
@@ -386,7 +406,7 @@ export const EVENT_SPEC_MAP = new Map<string, EventSpec>(
 
 export function getEventSpec(eventId: string): EventSpec | undefined {
   if (eventId === 'custom') return undefined;
-  return EVENT_SPEC_MAP.get(normalizeEventId(eventId));
+  return LEGACY_STAGE_EVENTS.get(eventId) ?? EVENT_SPEC_MAP.get(normalizeEventId(eventId));
 }
 
 // ---------------------------------------------------------------------------
@@ -394,29 +414,47 @@ export function getEventSpec(eventId: string): EventSpec | undefined {
 // ---------------------------------------------------------------------------
 
 export const ACTION_TO_TOP3_EVENTS: Record<ActionCategoryKey, readonly string[]> = {
-  jump: ['lands', 'passes', 'touches'],
-  shoot_attack: ['fires', 'hits', 'disappears'],
+  jump: ['avoids', 'lands', 'touches'],
+  shoot_attack: ['hits', 'touches', 'avoids'],
   shield_block: ['blocks', 'touches', 'hits'],
-  drag: ['touches', 'is_clicked', 'is_collected'],
-  crouch: ['avoids', 'passes', 'touches'],
-  dash_dodge: ['avoids', 'passes', 'touches'],
-  move: ['touches', 'passes', 'leaves_stage'],
-  generic: ['touches', 'hits', 'is_collected'],
+  drag: ['touches', 'is_clicked', 'is_hovered'],
+  hover_interact: ['is_hovered', 'is_clicked', 'touches'],
+  click_interact: ['is_clicked', 'is_hovered', 'touches'],
+  crouch: ['avoids', 'touches', 'lands'],
+  dash_dodge: ['avoids', 'touches', 'lands'],
+  move: ['touches', 'avoids', 'lands'],
+  generic: ['touches', 'hits', 'avoids'],
 };
 
 export function detectUpstreamActionCategory(node: BoardNode | undefined): ActionCategoryKey {
   if (!node) return 'generic';
-  const text = `${node.promptInput?.playerAction ?? ''} ${node.note}`.trim().toLowerCase();
+  const detailAction = (node.fields.actionBehavior?.action ?? '').trim().toLowerCase();
+  const text = detailAction || `${node.promptInput?.playerAction ?? ''} ${node.note}`.trim().toLowerCase();
 
   if (node.kind === 'action') {
-    if (/跳|跳跃|蹦|跃|jump|hop|leap/.test(text) || node.fields.actionMechanic === 'jump') {
+    if (
+      node.fields.actionCategory === 'object-interaction' ||
+      node.fields.actionCategory === 'dialogue-choice'
+    ) {
+      if (node.fields.actionControl?.interactionType === 'hover') {
+        return 'hover_interact';
+      }
+      if (node.fields.actionControl?.interactionType === 'drag') {
+        return 'drag';
+      }
+      return 'click_interact';
+    }
+    if (/跳|跳跃|蹦|跃|jump|hop|leap/.test(text) || (!detailAction && node.fields.actionMechanic === 'jump')) {
       return 'jump';
     }
-    if (/挡|盾|防|格挡|护盾|抵挡|保护|block|shield|guard|defend|parry/.test(text) || node.fields.actionMechanic === 'shield') {
+    if (/挡|盾|防|格挡|护盾|抵挡|保护|block|shield|guard|defend|parry/.test(text) || (!detailAction && node.fields.actionMechanic === 'shield')) {
       return 'shield_block';
     }
     if (/拖|拽|拉|drag|drop|pull/.test(text) || node.fields.actionControl?.interactionType === 'drag') {
       return 'drag';
+    }
+    if (node.fields.actionControl?.interactionType === 'hover') {
+      return 'hover_interact';
     }
     if (/蹲|下蹲|滑铲|俯身|crouch|duck|slide/.test(text)) {
       return 'crouch';
@@ -535,6 +573,7 @@ export const TEXT_COMPARATORS: readonly ComparatorOption[] = [
 export function getComparatorsForType(type: StateVariableType): readonly ComparatorOption[] {
   switch (type) {
     case 'number':
+    case 'timer':
       return NUMBER_COMPARATORS;
     case 'boolean':
       return BOOLEAN_COMPARATORS;
@@ -549,6 +588,8 @@ export function getDefaultComparatorForType(type: StateVariableType): PropertyCo
   switch (type) {
     case 'number':
       return '>=';
+    case 'timer':
+      return '<=';
     case 'boolean':
       return 'is_yes';
     case 'choice':

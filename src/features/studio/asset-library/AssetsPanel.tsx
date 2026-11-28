@@ -1,4 +1,4 @@
-import {starterOptions,starterImage} from './starterAssets';
+import { starterOptions, starterImage } from './starterAssets';
 import {
   useEffect,
   useRef,
@@ -6,14 +6,17 @@ import {
   type DragEvent as ReactDragEvent,
 } from 'react';
 import {
+  AppWindow,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
-  Film,
   Folder,
   FolderPlus,
+  Gamepad2,
+  Gauge,
   GripVertical,
+  LayoutGrid,
   LayoutPanelTop,
   Lock,
   Mountain,
@@ -24,17 +27,21 @@ import {
   Shapes,
   Sparkles,
   Trash2,
+  Type,
   Users,
   Volume2,
   X,
 } from 'lucide-react';
 import { COPY, type Language } from '../../../shared/i18n';
+import { STUDIO_TOOLTIP_ARROW_LEFT, STUDIO_TOOLTIP_BOX } from '../tooltipStyles';
 import {
   FIXED_ASSET_CATEGORIES,
+  GAME_UI_FOLDER_IDS,
   type AssetCategoryId,
   type AssetItem,
   type AssetSubFolder,
 } from './assetLibraryModel';
+import { AssetThumbnail } from './AssetThumbnail';
 
 export interface AiPlacedNotice {
   assetId: string;
@@ -44,7 +51,8 @@ export interface AiPlacedNotice {
 }
 
 interface AssetsPanelProps {
-  onAddStarter:(key:string)=>void;
+  onAddStarter: (key: string) => void;
+  pickingForStage?: boolean;
   lang: Language;
   isOpen: boolean;
   width: number;
@@ -52,9 +60,11 @@ interface AssetsPanelProps {
   items: AssetItem[];
   unlockedCategories: Record<AssetCategoryId, boolean>;
   selectedAssetId: string | null;
-  pickingForStage?: boolean;
   aiNotice: AiPlacedNotice | null;
+  isSpotlighted?: boolean;
+  highlightAddAsset?: boolean;
   onToggle: () => void;
+  onOpenAllAssets: () => void;
   onSelectAsset: (assetId: string) => void;
   onCreateSubFolder: (categoryId: AssetCategoryId, name: string) => string;
   onRenameSubFolder: (folderId: string, nextName: string) => void;
@@ -78,6 +88,7 @@ const CATEGORY_ICONS: Record<AssetCategoryId, typeof Users> = {
 
 export function AssetsPanel({
   onAddStarter,
+  pickingForStage,
   lang,
   isOpen,
   width,
@@ -85,9 +96,11 @@ export function AssetsPanel({
   items,
   unlockedCategories,
   selectedAssetId,
-  pickingForStage,
   aiNotice,
+  isSpotlighted = false,
+  highlightAddAsset = false,
   onToggle,
+  onOpenAllAssets,
   onSelectAsset,
   onCreateSubFolder,
   onRenameSubFolder,
@@ -97,6 +110,7 @@ export function AssetsPanel({
   onDismissAiNotice,
 }: AssetsPanelProps) {
   const t = COPY[lang].studio.assets;
+
   const stagePickHint = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
     if (pickingForStage && isOpen) stagePickHint.current?.focus();
@@ -109,12 +123,16 @@ export function AssetsPanel({
     characters: true,
     objects: false,
     backgrounds: false,
-    interface: false,
+    interface: true,
     effects: false,
   });
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({
     'folder-forest-friends': true,
     'folder-collectibles': true,
+    [GAME_UI_FOLDER_IDS.text]: true,
+    [GAME_UI_FOLDER_IDS.indicators]: true,
+    [GAME_UI_FOLDER_IDS.controls]: true,
+    [GAME_UI_FOLDER_IDS.panels]: true,
   });
 
   // Active target folder/category for the unified top toolbar actions
@@ -137,6 +155,30 @@ export function AssetsPanel({
   // HTML5 drag-and-drop reorganization state
   const [draggingAssetId, setDraggingAssetId] = useState<string | null>(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
+  const [folderTip, setFolderTip] = useState<{
+    text: string;
+    top: number;
+    left: number;
+  } | null>(null);
+
+  const showFolderTip = (text: string | undefined, el: HTMLElement) => {
+    if (!text) return;
+    const rect = el.getBoundingClientRect();
+    setFolderTip({
+      text,
+      top: rect.top + rect.height / 2,
+      left: rect.right + 8,
+    });
+  };
+
+  const getCategoryHint = (catId: AssetCategoryId): string | undefined => {
+    if (catId === 'characters') return t.catHintCharacters;
+    if (catId === 'objects') return t.catHintObjects;
+    if (catId === 'backgrounds') return t.catHintBackgrounds;
+    if (catId === 'interface') return t.catHintInterface;
+    if (catId === 'effects') return t.catHintEffects;
+    return undefined;
+  };
 
   // Auto-expand and focus category & sub-folder when idea-driven AI places a new asset
   useEffect(() => {
@@ -326,8 +368,6 @@ export function AssetsPanel({
     const hasExtraStates =
       (asset.categoryId === 'characters' || asset.categoryId === 'objects') &&
       asset.states.length > 1;
-    const isInterfaceText =
-      asset.categoryId === 'interface' && (asset.interfaceMode ?? 'text') === 'text';
 
     return (
       <div
@@ -362,29 +402,7 @@ export function AssetsPanel({
         />
 
         {/* WYSIWYG Miniature Thumbnail */}
-        <div className="w-6 h-6 rounded-md border border-[#E2E8F0] bg-white overflow-hidden flex items-center justify-center shrink-0">
-          {isInterfaceText && asset.typography ? (
-            <span
-              style={{
-                backgroundColor:
-                  asset.typography.textColor === '#FFFFFF' ? '#14244B' : '#F8FAFC',
-                color: asset.typography.textColor,
-              }}
-              className="w-full h-full flex items-center justify-center text-[10px] font-bold"
-            >
-              Aa
-            </span>
-          ) : activeSlot.mediaKind === 'video' ? (
-            <Film className="w-3.5 h-3.5 text-[#48B5A3]" aria-hidden="true" />
-          ) : (
-            <img
-              src={activeSlot.mediaUrl}
-              alt=""
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-contain"
-            />
-          )}
-        </div>
+        <AssetThumbnail asset={asset} size="md" className="border-[#E2E8F0]" />
 
         <span className="text-[13px] font-medium truncate flex-1">{asset.name}</span>
 
@@ -401,69 +419,135 @@ export function AssetsPanel({
   return (
     <>
     {starterOpen && <div className="fixed inset-0 z-[100] bg-slate-900/30 flex items-center justify-center p-6"><section className="bg-white rounded-2xl p-6 max-w-2xl w-full shadow-xl"><div className="flex justify-between mb-5"><h2 className="text-xl font-bold">{lang==='zh'?'内置素材 · 添加到我的素材':'Built-in assets · Add to my assets'}</h2><button onClick={()=>setStarterOpen(false)} aria-label="Close asset catalog">×</button></div><div className="grid grid-cols-4 gap-3">{starterOptions.map(o=><button key={o[0]} className="border rounded-xl p-3 hover:border-sky-400" onClick={()=>{onAddStarter(o[0]);setStarterOpen(false);}}><img src={starterImage(o[0])} alt="" className="w-20 h-20 mx-auto"/><span className="text-sm">{o[lang==='zh'?2:1]}</span></button>)}</div></section></div>}
-
     <aside
       aria-label={t.title}
       style={{ width: `${width}px` }}
-      className="shrink-0 bg-white border-r border-[#E2E8F0] flex flex-col min-h-0 select-none"
+      className={`shrink-0 bg-white border-r border-[#E2E8F0] flex flex-col min-h-0 select-none transition-shadow duration-300 ${
+        isSpotlighted
+          ? 'relative z-50 ring-2 ring-inset ring-[#38BDF8] shadow-[0_0_40px_rgba(56,189,248,0.28)]'
+          : ''
+      }`}
     >
     <button onClick={()=>setStarterOpen(true)} className="m-3 bg-sky-100 border border-sky-200 rounded-lg px-3 py-2 text-xs font-semibold">{lang==='zh'?'＋ 内置素材':'+ Built-in assets'}</button>
+      {pickingForStage && <p ref={stagePickHint} tabIndex={-1} className="mx-3 my-2 rounded-md bg-blue-50 px-3 py-2 text-xs text-blue-900">
+        {lang === 'zh' ? '选择一个素材放到舞台' : 'Choose an asset to place on stage'}
+      </p>}
       {/* Top Header */}
       <div className="h-11 px-3.5 border-b border-[#F1F5F9] flex items-center justify-between gap-2 shrink-0">
         <span className="font-display font-bold text-[15px] text-[#14244B] truncate">
           {t.title}
         </span>
-        <button
-          type="button"
-          onClick={onToggle}
-          title={t.collapse}
-          aria-label={t.collapse}
-          className="w-7 h-7 rounded-lg text-[#475569] hover:text-[#14244B] hover:bg-[#F1F5F9] flex items-center justify-center transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
-        >
-          <PanelLeftClose className="w-4 h-4" aria-hidden="true" />
-        </button>
+        <div className="relative group shrink-0">
+          <button
+            type="button"
+            onClick={onToggle}
+            aria-label={t.collapse}
+            className="w-7 h-7 rounded-lg text-[#475569] hover:text-[#14244B] hover:bg-[#F1F5F9] flex items-center justify-center transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
+          >
+            <PanelLeftClose className="w-4 h-4" aria-hidden="true" />
+          </button>
+          <div
+            role="tooltip"
+            className={`pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute right-0 top-full mt-1.5 z-40 whitespace-nowrap ${STUDIO_TOOLTIP_BOX}`}
+          >
+            {t.collapse}
+          </div>
+        </div>
       </div>
 
-      {/* Unified Top Action Toolbar: [Palette: Create Asset] [FolderPlus: Add Sub-folder] [Expand / Collapse All] */}
-      <div className="px-3 py-1.5 border-b border-[#E2E8F0] bg-[#FAFBFD] flex items-center justify-center gap-3 shrink-0">
-        <button
-          type="button"
-          onClick={handleToolbarAddAsset}
-          title={t.addAssetTo}
-          aria-label={t.addAssetTo}
-          className="w-8 h-7 rounded-md text-[#475569] hover:text-[#14244B] hover:bg-[#E2E8F0]/65 flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
-        >
-          <Palette className="w-4 h-4" aria-hidden="true" />
-        </button>
+      {/* Unified Top Action Toolbar: [Create Asset] [Add Sub-folder] [Expand/Collapse All] --- [All Assets (Icon, Far Right)] */}
+      <div className="px-2.5 py-1.5 border-b border-[#E2E8F0] bg-[#FAFBFD] flex items-center justify-between gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
+          <div className="relative group">
+            <button
+              type="button"
+              onClick={handleToolbarAddAsset}
+              aria-label={t.addAssetTo}
+              className={`w-7 h-7 rounded-md flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B] ${
+                highlightAddAsset
+                  ? 'bg-[#E0F2FE] text-[#0369A1] ring-2 ring-[#38BDF8] shadow-[0_0_16px_rgba(56,189,248,0.7)] animate-pulse'
+                  : 'text-[#475569] hover:text-[#14244B] hover:bg-[#E2E8F0]/65'
+              }`}
+            >
+              <Palette className="w-4 h-4" aria-hidden="true" />
+            </button>
+            {highlightAddAsset ? (
+              <div className="pointer-events-none absolute left-0 top-full mt-1.5 z-50 whitespace-nowrap">
+                <div className="relative px-2 py-1 rounded-md bg-[#0EA5E9] text-white text-[10px] font-bold shadow-lg">
+                  <span className="absolute -top-1 left-2.5 w-2 h-2 bg-[#0EA5E9] rotate-45" />
+                  <span className="relative">
+                    {lang === 'zh' ? '这里新建素材' : 'Create assets here'}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div
+                role="tooltip"
+                className={`pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-0 top-full mt-1.5 z-40 whitespace-nowrap ${STUDIO_TOOLTIP_BOX}`}
+              >
+                {t.addAssetTo}
+              </div>
+            )}
+          </div>
 
-        <button
-          type="button"
-          onClick={handleToolbarAddFolder}
-          title={t.addSubFolderTo}
-          aria-label={t.addSubFolderTo}
-          className="w-8 h-7 rounded-md text-[#475569] hover:text-[#14244B] hover:bg-[#E2E8F0]/65 flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
-        >
-          <FolderPlus className="w-4 h-4" aria-hidden="true" />
-        </button>
+          <div className="relative group">
+            <button
+              type="button"
+              onClick={handleToolbarAddFolder}
+              aria-label={t.addSubFolderTo}
+              className="w-7 h-7 rounded-md text-[#475569] hover:text-[#14244B] hover:bg-[#E2E8F0]/65 flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
+            >
+              <FolderPlus className="w-4 h-4" aria-hidden="true" />
+            </button>
+            <div
+              role="tooltip"
+              className={`pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-0 top-full mt-1.5 z-40 whitespace-nowrap ${STUDIO_TOOLTIP_BOX}`}
+            >
+              {t.addSubFolderTo}
+            </div>
+          </div>
 
-        <button
-          type="button"
-          onClick={handleToolbarToggleExpandAll}
-          title={areAllExpanded ? t.collapseAll : t.expandAll}
-          aria-label={areAllExpanded ? t.collapseAll : t.expandAll}
-          className="w-8 h-7 rounded-md text-[#475569] hover:text-[#14244B] hover:bg-[#E2E8F0]/65 flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
-        >
-          {areAllExpanded ? (
-            <ChevronsDownUp className="w-4 h-4" aria-hidden="true" />
-          ) : (
-            <ChevronsUpDown className="w-4 h-4" aria-hidden="true" />
-          )}
-        </button>
+          <div className="relative group">
+            <button
+              type="button"
+              onClick={handleToolbarToggleExpandAll}
+              aria-label={areAllExpanded ? t.collapseAll : t.expandAll}
+              className="w-7 h-7 rounded-md text-[#475569] hover:text-[#14244B] hover:bg-[#E2E8F0]/65 flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
+            >
+              {areAllExpanded ? (
+                <ChevronsDownUp className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <ChevronsUpDown className="w-4 h-4" aria-hidden="true" />
+              )}
+            </button>
+            <div
+              role="tooltip"
+              className={`pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-0 top-full mt-1.5 z-40 whitespace-nowrap ${STUDIO_TOOLTIP_BOX}`}
+            >
+              {areAllExpanded ? t.collapseAll : t.expandAll}
+            </div>
+          </div>
+        </div>
+
+        {/* Far-Right Icon-Only All Assets Button */}
+        <div className="relative group shrink-0">
+          <button
+            type="button"
+            onClick={onOpenAllAssets}
+            aria-label={t.allAssetsTitle}
+            className="w-7 h-7 rounded-md text-[#475569] hover:text-[#14244B] hover:bg-[#E2E8F0]/65 flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
+          >
+            <LayoutGrid className="w-4 h-4" aria-hidden="true" />
+          </button>
+          <div
+            role="tooltip"
+            className={`pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute right-0 top-full mt-1.5 z-40 whitespace-nowrap ${STUDIO_TOOLTIP_BOX}`}
+          >
+            {t.allAssetsBtn}
+          </div>
+        </div>
       </div>
 
-      {pickingForStage && <p ref={stagePickHint} tabIndex={-1} className="mx-3 my-2 rounded-md bg-blue-50 px-3 py-2 text-xs text-blue-900">
-        {lang === 'zh' ? '选择一个素材放到舞台' : 'Choose an asset to place on stage'}
-      </p>}
       {/* Idea-Triggered AI Auto-Placement Reveal Notice (Shown only when an idea creates an asset) */}
       {aiNotice && (
         <div className="mx-2.5 mt-2.5 px-3 py-2 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] text-[11px] text-[#1E3A8A] flex items-start justify-between gap-2 shrink-0">
@@ -503,11 +587,14 @@ export function AssetsPanel({
             resolvedTargetFolderId === null;
 
           // Locked Category: Strictly Progressive Reveal (greyed out, sealed, non-expandable)
+          const categoryHint = getCategoryHint(category.id);
           if (!isUnlocked) {
             return (
               <div
                 key={category.id}
                 aria-disabled="true"
+                onMouseEnter={(e) => showFolderTip(categoryHint, e.currentTarget)}
+                onMouseLeave={() => setFolderTip(null)}
                 className="pb-1 border-b border-[#F1F5F9] last:border-b-0"
               >
                 <div className="flex items-center gap-2 pl-6 pr-2 py-2 rounded-lg text-[#94A3B8] cursor-default">
@@ -534,6 +621,8 @@ export function AssetsPanel({
             >
               {/* Unlocked Fixed Top-Level Category Row */}
               <div
+                onMouseEnter={(e) => showFolderTip(categoryHint, e.currentTarget)}
+                onMouseLeave={() => setFolderTip(null)}
                 onDragOver={(e) => handleFolderDragOver(e, rootDropKey, true)}
                 onDragLeave={() => {
                   if (dropTargetKey === rootDropKey) setDropTargetKey(null);
@@ -605,7 +694,7 @@ export function AssetsPanel({
                     </div>
                   )}
 
-                  {/* Custom / AI Sub-Folders */}
+                  {/* Sub-Folders (including immutable Game UI folders) */}
                   {catFolders.map((subFolder) => {
                     const isSubOpen = expandedFolders[subFolder.id] ?? true;
                     const subItems = catItems.filter(
@@ -613,15 +702,27 @@ export function AssetsPanel({
                     );
                     const subDropKey = `folder::${subFolder.id}`;
                     const isSubHovered = dropTargetKey === subDropKey;
-                    const isRenaming = renamingFolderId === subFolder.id;
+                    const isImmutable = Boolean(subFolder.immutable);
+                    const isRenaming = !isImmutable && renamingFolderId === subFolder.id;
                     const isSubActiveTarget =
                       resolvedTargetCategory === category.id &&
                       resolvedTargetFolderId === subFolder.id;
+                    const folderHint =
+                      subFolder.id === GAME_UI_FOLDER_IDS.text
+                        ? t.gameUiFolderHintText
+                        : subFolder.id === GAME_UI_FOLDER_IDS.indicators
+                          ? t.gameUiFolderHintIndicators
+                          : subFolder.id === GAME_UI_FOLDER_IDS.controls
+                            ? t.gameUiFolderHintControls
+                            : subFolder.id === GAME_UI_FOLDER_IDS.panels
+                              ? t.gameUiFolderHintPanels
+                              : undefined;
 
                     return (
-
                       <div key={subFolder.id} className="space-y-0.5">
                         <div
+                          onMouseEnter={(e) => showFolderTip(folderHint, e.currentTarget)}
+                          onMouseLeave={() => setFolderTip(null)}
                           onDragOver={(e) => handleFolderDragOver(e, subDropKey, true)}
                           onDragLeave={() => {
                             if (dropTargetKey === subDropKey) setDropTargetKey(null);
@@ -652,10 +753,21 @@ export function AssetsPanel({
                             )}
                           </button>
 
-                          <Folder
-                            className="w-3.5 h-3.5 text-[#64748B] shrink-0"
-                            aria-hidden="true"
-                          />
+                          {(() => {
+                            if (subFolder.id === GAME_UI_FOLDER_IDS.text) {
+                              return <Type className="w-3.5 h-3.5 shrink-0 text-[#64748B]" aria-hidden="true" />;
+                            }
+                            if (subFolder.id === GAME_UI_FOLDER_IDS.indicators) {
+                              return <Gauge className="w-3.5 h-3.5 shrink-0 text-[#64748B]" aria-hidden="true" />;
+                            }
+                            if (subFolder.id === GAME_UI_FOLDER_IDS.controls) {
+                              return <Gamepad2 className="w-3.5 h-3.5 shrink-0 text-[#64748B]" aria-hidden="true" />;
+                            }
+                            if (subFolder.id === GAME_UI_FOLDER_IDS.panels) {
+                              return <AppWindow className="w-3.5 h-3.5 shrink-0 text-[#64748B]" aria-hidden="true" />;
+                            }
+                            return <Folder className="w-3.5 h-3.5 shrink-0 text-[#64748B]" aria-hidden="true" />;
+                          })()}
 
                           {isRenaming ? (
                             <input
@@ -675,6 +787,7 @@ export function AssetsPanel({
                               type="button"
                               onClick={() => toggleSubFolder(category.id, subFolder.id)}
                               onDoubleClick={() => {
+                                if (isImmutable) return;
                                 setRenamingFolderId(subFolder.id);
                                 setRenameDraft(subFolder.name);
                               }}
@@ -684,7 +797,7 @@ export function AssetsPanel({
                             </button>
                           )}
 
-                          {!isRenaming && (
+                          {!isRenaming && !isImmutable && (
                             <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
                               <button
                                 type="button"
@@ -738,6 +851,24 @@ export function AssetsPanel({
           );
         })}
       </div>
+
+      {/* Fixed-folder hover explanation tooltip (navy-blue style, floats cleanly outside scroll container) */}
+      {folderTip && (
+        <div
+          role="tooltip"
+          style={{
+            top: `${folderTip.top}px`,
+            left: `${folderTip.left}px`,
+            transform: 'translateY(-50%)',
+          }}
+          className="fixed z-60 pointer-events-none max-w-[230px]"
+        >
+          <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
+            <span className={STUDIO_TOOLTIP_ARROW_LEFT} />
+            <span className="relative">{folderTip.text}</span>
+          </div>
+        </div>
+      )}
     </aside>
     </>
   );

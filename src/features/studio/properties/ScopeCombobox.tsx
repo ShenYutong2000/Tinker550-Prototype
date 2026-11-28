@@ -9,9 +9,15 @@ export interface ScopeAssetOption {
   categoryId: AssetCategoryId;
 }
 
+export interface ScopeGroupOption {
+  id: string;
+  name: string;
+}
+
 interface ScopeComboboxProps {
   lang: Language;
   value: string;
+  groupOptions?: ScopeGroupOption[];
   assetOptions: ScopeAssetOption[];
   onChange: (nextValue: string) => void;
   variant?: 'compact' | 'form';
@@ -23,6 +29,7 @@ interface ScopeComboboxProps {
 export function ScopeCombobox({
   lang,
   value,
+  groupOptions = [],
   assetOptions,
   onChange,
   variant = 'compact',
@@ -68,8 +75,12 @@ export function ScopeCombobox({
 
   const selectedLabel = useMemo(() => {
     if (value === 'global') return s.scopeGlobal;
+    if (value.startsWith('group:')) {
+      const gid = value.slice('group:'.length);
+      return groupOptions.find((g) => g.id === gid)?.name ?? s.scopeGlobal;
+    }
     return assetOptions.find((a) => a.id === value)?.name ?? s.scopeGlobal;
-  }, [assetOptions, s.scopeGlobal, value]);
+  }, [assetOptions, groupOptions, s.scopeGlobal, value]);
 
   const trimmedQuery = query.trim().toLowerCase();
 
@@ -84,28 +95,43 @@ export function ScopeCombobox({
 
   const filteredGroups = useMemo(() => {
     const rawGroups: {
-      cat: AssetCategoryId;
+      cat: 'group' | AssetCategoryId;
       label: string;
       searchAliases: string;
-      items: ScopeAssetOption[];
+      items: { optionValue: string; name: string }[];
     }[] = [
+      {
+        cat: 'group',
+        label: s.groupGroups,
+        searchAliases: 'group groups 容器 容器组',
+        items: groupOptions.map((g) => ({
+          optionValue: `group:${g.id}`,
+          name: g.name,
+        })),
+      },
       {
         cat: 'characters',
         label: s.groupCharacters,
-        searchAliases: 'characters 角色',
-        items: assetOptions.filter((a) => a.categoryId === 'characters'),
+        searchAliases: 'character characters 角色',
+        items: assetOptions
+          .filter((a) => a.categoryId === 'characters')
+          .map((a) => ({ optionValue: a.id, name: a.name })),
       },
       {
         cat: 'objects',
         label: s.groupObjects,
-        searchAliases: 'objects 物品',
-        items: assetOptions.filter((a) => a.categoryId === 'objects'),
+        searchAliases: 'object objects 物品',
+        items: assetOptions
+          .filter((a) => a.categoryId === 'objects')
+          .map((a) => ({ optionValue: a.id, name: a.name })),
       },
       {
         cat: 'backgrounds',
         label: s.groupBackgrounds,
-        searchAliases: 'scenes backgrounds 场景 背景',
-        items: assetOptions.filter((a) => a.categoryId === 'backgrounds'),
+        searchAliases: 'scene scenes background backgrounds 场景 背景',
+        items: assetOptions
+          .filter((a) => a.categoryId === 'backgrounds')
+          .map((a) => ({ optionValue: a.id, name: a.name })),
       },
     ];
 
@@ -123,8 +149,10 @@ export function ScopeCombobox({
       .filter((grp) => grp.items.length > 0);
   }, [
     assetOptions,
+    groupOptions,
     s.groupBackgrounds,
     s.groupCharacters,
+    s.groupGroups,
     s.groupObjects,
     trimmedQuery,
   ]);
@@ -134,7 +162,7 @@ export function ScopeCombobox({
     if (showGlobal) ids.push('global');
     for (const grp of filteredGroups) {
       for (const item of grp.items) {
-        ids.push(item.id);
+        ids.push(item.optionValue);
       }
     }
     return ids;
@@ -223,7 +251,7 @@ export function ScopeCombobox({
             </div>
           </div>
 
-          {/* Searchable Grouped Options (Categories stay visible during search, unbolded) */}
+          {/* Searchable Grouped Options (Global -> Group -> Character -> Object -> Background) */}
           <div className="max-h-56 overflow-y-auto p-1.5 space-y-1">
             {showGlobal && (
               <button
@@ -251,14 +279,14 @@ export function ScopeCombobox({
                 </div>
                 <div className="space-y-0.5">
                   {grp.items.map((item) => {
-                    const isSelected = value === item.id;
+                    const isSelected = value === item.optionValue;
                     return (
                       <button
-                        key={item.id}
+                        key={item.optionValue}
                         type="button"
                         role="option"
                         aria-selected={isSelected}
-                        onClick={() => handleSelect(item.id)}
+                        onClick={() => handleSelect(item.optionValue)}
                         className={`w-full flex items-center justify-between gap-2 pl-4 pr-2.5 py-1.5 rounded-lg text-xs transition-colors cursor-pointer ${
                           isSelected
                             ? 'bg-[#F0F9FF] text-[#14244B] font-semibold'

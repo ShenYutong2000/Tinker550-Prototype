@@ -1,3 +1,4 @@
+import { stageParameterSourceLabel, type StageBoardContext } from '../playtest/stageProject';
 import {
   useCallback,
   useEffect,
@@ -17,6 +18,7 @@ import {
   Copy,
   Database,
   FileText,
+  GitBranch,
   GitCommitHorizontal,
   Layers,
   Link2,
@@ -28,21 +30,33 @@ import {
   Plus,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
   StickyNote,
   Trash2,
   Unlink,
   X,
   Zap,
 } from 'lucide-react';
-import type { AssetItem } from '../asset-library/assetLibraryModel';
+import type { AssetCategoryId, AssetItem } from '../asset-library/assetLibraryModel';
+import {
+  STUDIO_TOOLTIP_ARROW_LEFT,
+  STUDIO_TOOLTIP_ARROW_TOP,
+  STUDIO_TOOLTIP_BOX,
+  STUDIO_TOOLTIP_DESC,
+  STUDIO_TOOLTIP_TITLE,
+} from '../tooltipStyles';
 import {
   collectNumericBoardParameters,
+  collectScopedNumericParameters,
   computeLoopEdgeIds,
   resolveActionControl,
   resolvePlaybackSettings,
 } from '../playtest/boardPlayEngine';
 import { COPY, type Language } from '../../../shared/i18n';
 import {
+  assetCategorySupportsProperties,
+  formatVariableValue,
+  type PropertyScopeKind,
   type ScopedStateVariable,
   type StateVariable,
   type StateVariableValue,
@@ -59,6 +73,7 @@ import {
   NODE_CATALOG,
   formatActionControlKey,
   getCollapsedAncestorGroup,
+  getComboFramesForAction,
   getDescendantNodeIds,
   getGroupDefId,
   getNodeAssetIds,
@@ -67,7 +82,10 @@ import {
   isActionInsideComboFrame,
   isDescendantOf,
   resolveEdgeType,
+  resolveFlowControlConfig,
   resolveGroupCode,
+  resolveOutcomeAddingKind,
+  resolveOutcomeCategory,
   type BoardComboFrame,
   type BoardEdge,
   type BoardNode,
@@ -77,12 +95,18 @@ import {
 } from './studioModel';
 import type { EdgeConditionGroup } from './arrowConditionModel';
 import { StateManagerPanel } from '../properties/StateManagerPanel';
+import { PropertyEditorModal } from '../properties/PropertyEditorModal';
+import type { ScopeGroupOption } from '../properties/ScopeCombobox';
 import { ArrowConditionBuilder } from './ArrowConditionBuilder';
 import { GroupInfoModal } from './GroupInfoModal';
 import { GroupDirectoryPanel } from './GroupDirectoryPanel';
 import { CardExpandedPanel } from './cards/CardExpandedPanel';
-import { stageParameterSourceLabel, type StageBoardContext } from '../playtest/stageProject';
 import { CardPromptFront } from './cards/CardPromptFront';
+import {
+  formatOutcomeBehaviorSummary,
+  formatOutcomeSpawningSummary,
+} from './outcomeBehaviorHelpers';
+import { formatFlowControlSummary } from './flowControlHelpers';
 
 interface DesignBoardProps {
   lang: Language;
@@ -104,6 +128,10 @@ interface DesignBoardProps {
   onToggleStageTemplate: (nodeId: string) => void;
   onToggleStageReset: (nodeId: string) => void;
   activePlayEdgeIds?: string[];
+  guidanceHighlightButtons?: ('add-card' | 'connect' | 'directory')[];
+  gameFeeling?: string;
+  showNorthStar?: boolean;
+  onChangeGameFeeling?: (next: string) => void;
   onSelectNode: (id: string | null) => void;
   onConsumeAutoFocus: () => void;
   onDragNode: (id: string, dx: number, dy: number) => void;
@@ -132,7 +160,7 @@ interface DesignBoardProps {
   ) => void;
   onResetNodeAutoFields: (id: string) => void;
   onDeleteNode: (id: string) => void;
-  onAddNodeAt: (kind: NodeKind, worldX: number, worldY: number, outcomeMode?: 'property'|'visual') => void;
+  onAddNodeAt: (kind: NodeKind, worldX: number, worldY: number) => void;
   onAddComboFrame: (x: number, y: number, width?: number, height?: number) => string;
   onUpdateComboFrame: (id: string, patch: Partial<BoardComboFrame>) => void;
   onDeleteComboFrame: (id: string) => void;
@@ -158,22 +186,29 @@ interface DesignBoardProps {
   onDeleteEdge: (edgeId: string) => void;
   onToggleStateManager: (open?: boolean) => void;
   onAddGlobalVariable: (variable: StateVariable) => void;
+  onAddGroupProperty: (groupId: string, variable: StateVariable) => void;
   onAddAssetProperty: (assetId: string, variable: StateVariable) => void;
+  onAddAssetState?: (assetId: string, stateName: string) => string | undefined;
+  onCreateAsset?: (categoryId: AssetCategoryId, folderId?: string | null) => AssetItem | void;
+  onOpenAssetEditor?: (
+    assetId: string,
+    options?: { stateId?: string; createNewState?: boolean },
+  ) => string | void;
   onUpdateVariable: (
-    scope: 'global' | 'asset',
-    assetId: string | undefined,
+    scope: PropertyScopeKind,
+    ownerId: string | undefined,
     variable: StateVariable,
   ) => void;
   onMoveVariableScope: (
-    fromScope: 'global' | 'asset',
-    fromAssetId: string | undefined,
-    toScope: 'global' | 'asset',
-    toAssetId: string | undefined,
+    fromScope: PropertyScopeKind,
+    fromOwnerId: string | undefined,
+    toScope: PropertyScopeKind,
+    toOwnerId: string | undefined,
     variable: StateVariable,
   ) => void;
   onDeleteVariable: (
-    scope: 'global' | 'asset',
-    assetId: string | undefined,
+    scope: PropertyScopeKind,
+    ownerId: string | undefined,
     variableId: string,
   ) => void;
   onUpdatePlayValue: (variableId: string, value: StateVariableValue) => void;
@@ -210,6 +245,8 @@ function renderKindIcon(kind: NodeKind, color: string) {
       return <Award {...props} />;
     case 'group':
       return <Layers {...props} />;
+    case 'flow-control':
+      return <GitBranch {...props} />;
     case 'draft':
       return <StickyNote {...props} />;
   }
@@ -454,7 +491,7 @@ function getAnchorPointToward(
 }
 
 const NARRATIVE_KINDS: NodeKind[] = ['narration', 'dialogue'];
-const GAMEPLAY_KINDS: NodeKind[] = ['challenge', 'action'];
+const GAMEPLAY_KINDS: NodeKind[] = ['challenge', 'action', 'outcome'];
 
 export function DesignBoard({
   lang,
@@ -476,6 +513,10 @@ export function DesignBoard({
   onToggleStageTemplate,
   onToggleStageReset,
   activePlayEdgeIds,
+  guidanceHighlightButtons = [],
+  gameFeeling = '',
+  showNorthStar = false,
+  onChangeGameFeeling,
   onSelectNode,
   onConsumeAutoFocus,
   onDragNode,
@@ -506,7 +547,11 @@ export function DesignBoard({
   onDeleteEdge,
   onToggleStateManager,
   onAddGlobalVariable,
+  onAddGroupProperty,
   onAddAssetProperty,
+  onAddAssetState,
+  onCreateAsset,
+  onOpenAssetEditor,
   onUpdateVariable,
   onMoveVariableScope,
   onDeleteVariable,
@@ -535,19 +580,102 @@ export function DesignBoard({
   } | null>(null);
   const [groupDirectoryOpen, setGroupDirectoryOpen] = useState(false);
   const [groupCopyMenuId, setGroupCopyMenuId] = useState<string | null>(null);
+  const [groupPropMenuId, setGroupPropMenuId] = useState<string | null>(null);
+  const [groupPropModal, setGroupPropModal] = useState<{
+    mode: 'add' | 'edit';
+    groupId: string;
+    variable?: StateVariable;
+  } | null>(null);
+  const [quickNewPropModal, setQuickNewPropModal] = useState<{
+    onCreated?: (entry: ScopedStateVariable) => void;
+  } | null>(null);
+
+  const quickPropEligibleGroups: ScopeGroupOption[] = useMemo(() => {
+    const seen = new Set<string>();
+    const out: ScopeGroupOption[] = [];
+    for (const node of nodes) {
+      if (node.kind !== 'group') continue;
+      const defId = getGroupDefId(node);
+      if (seen.has(defId)) continue;
+      seen.add(defId);
+      const name =
+        node.title.trim() ||
+        resolveGroupCode(node, nodes) ||
+        (lang === 'zh' ? '未命名容器' : 'Untitled Group');
+      out.push({ id: node.id, name });
+    }
+    return out;
+  }, [lang, nodes]);
+
+  const quickPropEligibleAssets = useMemo(
+    () =>
+      assetItems
+        .filter((a) => assetCategorySupportsProperties(a.categoryId))
+        .map((a) => ({ id: a.id, name: a.name, categoryId: a.categoryId })),
+    [assetItems],
+  );
+
+  const quickPropExistingNamesByScope = useMemo(() => {
+    const map: Record<string, string[]> = {
+      global: scopedVariables
+        .filter((v) => v.scope === 'global')
+        .map((v) => v.variable.name),
+    };
+    for (const g of quickPropEligibleGroups) {
+      map[`group:${g.id}`] = [];
+    }
+    for (const v of scopedVariables) {
+      if (v.scope === 'group' && v.groupId) {
+        const key = `group:${v.groupId}`;
+        if (!map[key]) map[key] = [];
+        map[key].push(v.variable.name);
+      }
+    }
+    for (const a of quickPropEligibleAssets) {
+      map[a.id] = [];
+    }
+    for (const v of scopedVariables) {
+      if (v.scope === 'asset' && v.assetId) {
+        if (!map[v.assetId]) map[v.assetId] = [];
+        map[v.assetId].push(v.variable.name);
+      }
+    }
+    return map;
+  }, [quickPropEligibleAssets, quickPropEligibleGroups, scopedVariables]);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
-  const actionCardElements = useRef(new Map<string, HTMLDivElement>());
+  const [boardNotice, setBoardNotice] = useState<string | null>(null);
+  const boardNoticeTimerRef = useRef<number | null>(null);
+  const showBoardNotice = useCallback((message: string) => {
+    setBoardNotice(message);
+    if (boardNoticeTimerRef.current !== null) {
+      window.clearTimeout(boardNoticeTimerRef.current);
+    }
+    boardNoticeTimerRef.current = window.setTimeout(() => {
+      boardNoticeTimerRef.current = null;
+      setBoardNotice(null);
+    }, 3200);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (boardNoticeTimerRef.current !== null) {
+        window.clearTimeout(boardNoticeTimerRef.current);
+      }
+    };
+  }, []);
   const [multiSelectedActionIds, setMultiSelectedActionIds] = useState<string[]>([]);
   const [nodeContextMenu, setNodeContextMenu] = useState<{
     nodeId: string;
     x: number;
     y: number;
   } | null>(null);
-  const [edgeContextMenu, setEdgeContextMenu] = useState<{
+  const [edgeFormatMenu, setEdgeFormatMenu] = useState<{
     edgeId: string;
     x: number;
     y: number;
   } | null>(null);
+  const [northStarOpen, setNorthStarOpen] = useState(false);
+  const [northStarDraft, setNorthStarDraft] = useState('');
+
   const [isConnectMode, setIsConnectMode] = useState(false);
   const [connectingFrom, setConnectingFrom] = useState<
     | { kind: 'node'; nodeId: string; side: 'left' | 'right' }
@@ -561,7 +689,18 @@ export function DesignBoard({
     x: number;
     y: number;
   } | null>(null);
-  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [openToolbarMenu, setOpenToolbarMenu] = useState<'card' | 'group' | null>(null);
+  const addMenuOpen = openToolbarMenu === 'card';
+  const addGroupMenuOpen = openToolbarMenu === 'group';
+  const setAddMenuOpen = useCallback(
+    (v: boolean | ((prev: boolean) => boolean)) => {
+      setOpenToolbarMenu((prev) => {
+        const next = typeof v === 'function' ? v(prev === 'card') : v;
+        return next ? 'card' : null;
+      });
+    },
+    [],
+  );
   const [boardSize, setBoardSize] = useState({ width: 720, height: 560 });
 
   useEffect(() => {
@@ -825,8 +964,16 @@ export function DesignBoard({
 
     const onWheel = (event: WheelEvent) => {
       const target = event.target as HTMLElement | null;
-      if (target) {
+      if (target && !event.ctrlKey && !event.metaKey) {
         if (target.closest('[data-board-overlay="true"], [data-card-popover="true"]')) {
+          return;
+        }
+        const cardScrollEl = target.closest('[data-card-scroll="true"]') as HTMLElement | null;
+        if (cardScrollEl) {
+          if (cardScrollEl.scrollHeight > cardScrollEl.clientHeight + 1) {
+            return;
+          }
+          event.preventDefault();
           return;
         }
         let cursor: HTMLElement | null = target;
@@ -880,7 +1027,7 @@ export function DesignBoard({
         setEditingGroupInfo(null);
         setGroupDirectoryOpen(false);
         setGroupCopyMenuId(null);
-        setEdgeContextMenu(null);
+        setEdgeFormatMenu(null);
         setNodeContextMenu(null);
         setMultiSelectedActionIds([]);
         setAddMenuOpen(false);
@@ -900,6 +1047,63 @@ export function DesignBoard({
       return validIds.length === prev.length ? prev : validIds;
     });
   }, [nodeMap]);
+
+  // Keep newly expanded (or dynamically resized) cards comfortably inside the visible board viewport
+  useEffect(() => {
+    if (!expandedNodeId) return;
+    let raf2 = 0;
+    let ro: ResizeObserver | null = null;
+    const frameCard = () => {
+      const container = containerRef.current;
+      if (!container) return;
+      const cardEl = container.querySelector(
+        `[data-board-node-id="${expandedNodeId}"]`,
+      ) as HTMLElement | null;
+      if (!cardEl) return;
+      const boardRect = container.getBoundingClientRect();
+      const cardRect = cardEl.getBoundingClientRect();
+      const pad = 16;
+      let dx = 0;
+      let dy = 0;
+      if (cardRect.right > boardRect.right - pad) {
+        dx = boardRect.right - pad - cardRect.right;
+      }
+      if (cardRect.left + dx < boardRect.left + pad) {
+        dx = boardRect.left + pad - cardRect.left;
+      }
+      if (cardRect.bottom > boardRect.bottom - pad) {
+        dy = boardRect.bottom - pad - cardRect.bottom;
+      }
+      if (cardRect.top + dy < boardRect.top + pad) {
+        dy = boardRect.top + pad - cardRect.top;
+      }
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+        setPan((prev) => ({
+          x: Math.round(prev.x + dx),
+          y: Math.round(prev.y + dy),
+        }));
+      }
+    };
+    const raf1 = requestAnimationFrame(() => {
+      frameCard();
+      raf2 = requestAnimationFrame(frameCard);
+      const container = containerRef.current;
+      const cardEl = container?.querySelector(
+        `[data-board-node-id="${expandedNodeId}"]`,
+      ) as HTMLElement | null;
+      if (cardEl && typeof ResizeObserver !== 'undefined') {
+        ro = new ResizeObserver(() => {
+          frameCard();
+        });
+        ro.observe(cardEl);
+      }
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+      ro?.disconnect();
+    };
+  }, [expandedNodeId]);
 
   const handleFitView = useCallback(() => {
     const rect = containerRef.current?.getBoundingClientRect();
@@ -947,8 +1151,35 @@ export function DesignBoard({
     });
   }, [nodeMap, nodes]);
 
+  const tryConnectNodes = useCallback(
+    (
+      fromId: string | null,
+      toId: string,
+      entryOffset?: { dx: number; dy: number },
+    ): string | null => {
+      const fromNode = fromId ? nodeMap.get(fromId) : undefined;
+      const toNode = nodeMap.get(toId);
+      if (toNode?.kind === 'flow-control' && (!fromId || fromNode?.kind !== 'group')) {
+        showBoardNotice(t.flowControlGroupOnlyToast);
+        return null;
+      }
+      return onConnectNodes(fromId, toId, entryOffset);
+    },
+    [
+      nodeMap,
+      onConnectNodes,
+      showBoardNotice,
+      t.flowControlGroupOnlyToast,
+    ],
+  );
+
   const completeAirTriggerToNode = useCallback(
     (node: BoardNode, originWorldX: number, originWorldY: number, wasDragged: boolean) => {
+      if (node.kind === 'flow-control') {
+        showBoardNotice(t.flowControlGroupOnlyToast);
+        exitConnectMode();
+        return;
+      }
       const dim = getNodeDimensions(node);
       const cardWidth = expandedNodeId === node.id ? CARD_EXPANDED_WIDTH : dim.width;
       const dxRaw = originWorldX - node.x;
@@ -963,17 +1194,23 @@ export function DesignBoard({
                 : Math.round(dxRaw),
             dy: Math.round(dyRaw),
           };
-      const createdId = onConnectNodes(null, node.id, entryOffset);
+      const createdId = tryConnectNodes(null, node.id, entryOffset);
       exitConnectMode();
       if (createdId) {
         setEditingEdgeId(createdId);
       }
     },
-    [exitConnectMode, expandedNodeId, onConnectNodes],
+    [
+      exitConnectMode,
+      expandedNodeId,
+      showBoardNotice,
+      t.flowControlGroupOnlyToast,
+      tryConnectNodes,
+    ],
   );
 
   const handleCanvasPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    setEdgeContextMenu(null);
+    setEdgeFormatMenu(null);
     setNodeContextMenu(null);
     if (event.target !== event.currentTarget) return;
     if (event.button !== 0) return;
@@ -986,6 +1223,7 @@ export function DesignBoard({
     setEditingGroupInfo(null);
     setGroupDirectoryOpen(false);
     setGroupCopyMenuId(null);
+    setGroupPropMenuId(null);
     setAddMenuOpen(false);
 
     if (isConnectMode && (!connectingFrom || connectingFrom.kind === 'air')) {
@@ -1313,9 +1551,10 @@ export function DesignBoard({
       event.stopPropagation();
       setAddMenuOpen(false);
       setEditingEdgeId(null);
-      setEdgeContextMenu(null);
+      setEdgeFormatMenu(null);
       setNodeContextMenu(null);
       setGroupCopyMenuId(null);
+      setGroupPropMenuId(null);
       const prevSelectedNode =
         selectedNodeId && selectedNodeId !== node.id ? nodeMap.get(selectedNodeId) : undefined;
       const seed =
@@ -1341,9 +1580,10 @@ export function DesignBoard({
     event.stopPropagation();
     setAddMenuOpen(false);
     setEditingEdgeId(null);
-    setEdgeContextMenu(null);
+    setEdgeFormatMenu(null);
     setNodeContextMenu(null);
     setGroupCopyMenuId(null);
+    setGroupPropMenuId(null);
 
     // Dragging from open air inside an expanded Group in Connect mode -> start a standalone trigger arrow!
     if (
@@ -1369,7 +1609,10 @@ export function DesignBoard({
 
     if (connectingFrom?.kind === 'shared-condition') {
       const srcEdge = edgeMap.get(connectingFrom.sourceEdgeId);
-      if (
+      const srcFromNode = srcEdge?.fromId ? nodeMap.get(srcEdge.fromId) : undefined;
+      if (node.kind === 'flow-control' && srcFromNode?.kind !== 'group') {
+        showBoardNotice(t.flowControlGroupOnlyToast);
+      } else if (
         NODE_CATALOG[node.kind].isPlayable &&
         srcEdge &&
         srcEdge.fromId !== node.id
@@ -1396,7 +1639,7 @@ export function DesignBoard({
 
     if (connectingFromId) {
       if (connectingFromId !== node.id && NODE_CATALOG[node.kind].isPlayable) {
-        onConnectNodes(connectingFromId, node.id);
+        tryConnectNodes(connectingFromId, node.id);
       }
       exitConnectMode();
       return;
@@ -1438,11 +1681,14 @@ export function DesignBoard({
     setAddMenuOpen(false);
     setEditingEdgeId(null);
     setEditingGroupInfo(null);
-    setEdgeContextMenu(null);
+    setEdgeFormatMenu(null);
 
     if (connectingFrom?.kind === 'shared-condition') {
       const srcEdge = edgeMap.get(connectingFrom.sourceEdgeId);
-      if (
+      const srcFromNode = srcEdge?.fromId ? nodeMap.get(srcEdge.fromId) : undefined;
+      if (node.kind === 'flow-control' && srcFromNode?.kind !== 'group') {
+        showBoardNotice(t.flowControlGroupOnlyToast);
+      } else if (
         NODE_CATALOG[node.kind].isPlayable &&
         srcEdge &&
         srcEdge.fromId !== node.id
@@ -1468,7 +1714,7 @@ export function DesignBoard({
     }
 
     if (connectingFrom?.kind === 'node' && connectingFrom.nodeId !== node.id) {
-      onConnectNodes(connectingFrom.nodeId, node.id);
+      tryConnectNodes(connectingFrom.nodeId, node.id);
       exitConnectMode();
       return;
     }
@@ -1519,19 +1765,23 @@ export function DesignBoard({
       NODE_CATALOG[node.kind].isPlayable
     ) {
       event.stopPropagation();
-      onConnectNodes(connectingFrom.nodeId, node.id);
+      tryConnectNodes(connectingFrom.nodeId, node.id);
       exitConnectMode();
     }
   };
 
-  const handleAddKindInViewport = (kind: NodeKind, outcomeMode: 'property'|'visual' = 'property') => {
-    const add = (kind:NodeKind,x:number,y:number) => onAddNodeAt(kind,x,y,outcomeMode);
+  const handleAddKindInViewport = (kind: NodeKind) => {
     setAddMenuOpen(false);
     const selected = selectedNodeId ? nodeMap.get(selectedNodeId) : null;
     if (selected) {
-      if (selected.kind === 'group' && !selected.collapsed && kind !== 'group') {
+      if (
+        selected.kind === 'group' &&
+        !selected.collapsed &&
+        kind !== 'group' &&
+        kind !== 'flow-control'
+      ) {
         const siblingCount = nodes.filter((n) => n.parentId === selected.id).length;
-        add(
+        onAddNodeAt(
           kind,
           Math.round(selected.x + 24 + (siblingCount % 2) * 284),
           Math.round(selected.y + GROUP_HEADER_HEIGHT + 24 + Math.floor(siblingCount / 2) * 156),
@@ -1539,18 +1789,18 @@ export function DesignBoard({
         return;
       }
       const sDim = getNodeDimensions(selected);
-      add(kind, Math.round(selected.x + sDim.width + 48), Math.round(selected.y));
+      onAddNodeAt(kind, Math.round(selected.x + sDim.width + 48), Math.round(selected.y));
       return;
     }
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect) {
-      add(kind, 180, 180);
+      onAddNodeAt(kind, 180, 180);
       return;
     }
     const cx = (rect.width / 2 - pan.x) / zoom - (kind === 'group' ? 240 : 122);
     const cy = ((rect.height + 80) / 2 - pan.y) / zoom - (kind === 'group' ? 140 : 64);
     const offset = nodes.length === 0 ? 0 : ((nodes.length % 4) - 1.5) * 32;
-    add(kind, Math.round(cx + offset), Math.round(cy + offset * 0.6));
+    onAddNodeAt(kind, Math.round(cx + offset), Math.round(cy + offset * 0.6));
   };
 
   const createComboBoxAroundActions = useCallback(
@@ -1565,23 +1815,33 @@ export function DesignBoard({
       let maxY = -Infinity;
       for (const n of actionNodes) {
         const dim = getNodeDimensions(n);
-        const element = actionCardElements.current.get(n.id);
-        const w = element?.offsetWidth ?? (expandedNodeId === n.id ? CARD_EXPANDED_WIDTH : dim.width);
-        const h = element?.offsetHeight ?? dim.height;
+        const cardEl = containerRef.current?.querySelector(
+          `[data-board-node-id="${n.id}"]`,
+        ) as HTMLElement | null;
+        const measuredW =
+          cardEl && cardEl.offsetWidth > 0
+            ? cardEl.offsetWidth
+            : expandedNodeId === n.id
+              ? CARD_EXPANDED_WIDTH
+              : dim.width;
+        const measuredH =
+          cardEl && cardEl.offsetHeight > 0
+            ? cardEl.offsetHeight
+            : Math.max(dim.height, 240);
         minX = Math.min(minX, n.x);
         minY = Math.min(minY, n.y);
-        maxX = Math.max(maxX, n.x + w);
-        maxY = Math.max(maxY, n.y + h);
+        maxX = Math.max(maxX, n.x + measuredW);
+        maxY = Math.max(maxY, n.y + measuredH);
       }
-      const padX = 20;
-      const padY = 20;
+      const padX = 18;
+      const padY = 18;
       onAddComboFrame(
         Math.round(minX - padX),
         Math.round(minY - padY),
         Math.round(maxX - minX + padX * 2),
         Math.round(maxY - minY + padY * 2),
       );
-      setMultiSelectedActionIds(actionIds);
+      setMultiSelectedActionIds([]);
     },
     [expandedNodeId, nodeMap, onAddComboFrame],
   );
@@ -1595,7 +1855,12 @@ export function DesignBoard({
     }
     const selected = selectedNodeId ? nodeMap.get(selectedNodeId) : null;
     if (selected && selected.kind === 'action') {
-      createComboBoxAroundActions([selected.id]);
+      onAddComboFrame(
+        Math.round(selected.x - 24),
+        Math.round(selected.y - 36),
+        COMBO_FRAME_DEFAULT_WIDTH,
+        COMBO_FRAME_DEFAULT_HEIGHT,
+      );
       return;
     }
     const rect = containerRef.current?.getBoundingClientRect();
@@ -1610,7 +1875,7 @@ export function DesignBoard({
   };
 
   const openEdgeConditionEditor = (edge: BoardEdge) => {
-    setEdgeContextMenu(null);
+    setEdgeFormatMenu(null);
     setNodeContextMenu(null);
     setEditingNodeId(null);
     setExpandedNodeId(null);
@@ -1649,21 +1914,12 @@ export function DesignBoard({
     }
     setAddMenuOpen(false);
     setEditingEdgeId(null);
-    setEdgeContextMenu(null);
+    setEdgeFormatMenu(null);
     setGroupCopyMenuId(null);
     setNodeContextMenu({ nodeId: node.id, x, y });
   };
 
-  const handleEdgeConditionContextMenu = (
-    edge: BoardEdge,
-    event: ReactMouseEvent<SVGElement | HTMLDivElement | HTMLButtonElement>,
-  ) => {
-    event.preventDefault();
-    event.stopPropagation();
-    openEdgeConditionEditor(edge);
-  };
-
-  const handleEdgeContextMenu = (
+  const handleEdgeFormatClick = (
     edge: BoardEdge,
     event: ReactMouseEvent<SVGElement | HTMLDivElement | HTMLButtonElement>,
   ) => {
@@ -1673,12 +1929,22 @@ export function DesignBoard({
     if (!rect) return;
     const rawX = event.clientX - rect.left;
     const rawY = event.clientY - rect.top;
-    const x = Math.max(12, Math.min(rect.width - 208, rawX));
-    const y = Math.max(12, Math.min(rect.height - 132, rawY));
+    const x = Math.max(12, Math.min(rect.width - 270, rawX));
+    const y = Math.max(12, Math.min(rect.height - 180, rawY));
     setAddMenuOpen(false);
     setEditingEdgeId(null);
     setNodeContextMenu(null);
-    setEdgeContextMenu({ edgeId: edge.id, x, y });
+    setEdgeFormatMenu({ edgeId: edge.id, x, y });
+  };
+
+  const handleEdgeConditionRightClick = (
+    edge: BoardEdge,
+    event: ReactMouseEvent<SVGElement | HTMLDivElement | HTMLButtonElement>,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setAddMenuOpen(false);
+    openEdgeConditionEditor(edge);
   };
 
   const connectingSourceNode =
@@ -1866,14 +2132,55 @@ export function DesignBoard({
         parts.push(t.playClick);
       }
     } else if (node.kind === 'challenge') {
-      const paramCount = node.fields.relatedParameters?.length ?? 0;
-      if (node.fields.relatedBehavior) {
-        parts.push(lang === 'zh' ? '含行为' : 'Behavior');
-      }
-      if (paramCount > 0) {
-        parts.push(
-          lang === 'zh' ? `${paramCount} 项参数` : `${paramCount} param${paramCount > 1 ? 's' : ''}`,
+      const behaviors = node.fields.relatedBehaviors;
+      if (behaviors && behaviors.length > 0) {
+        const activeCount = behaviors.filter((beh) => beh.enabled !== false).length;
+        if (activeCount === behaviors.length) {
+          parts.push(
+            lang === 'zh'
+              ? `${behaviors.length} 项行为`
+              : `${behaviors.length} behavior${behaviors.length > 1 ? 's' : ''}`,
+          );
+        } else {
+          parts.push(
+            lang === 'zh'
+              ? `${activeCount}/${behaviors.length} 行为启用`
+              : `${activeCount}/${behaviors.length} active`,
+          );
+        }
+        const totalParams = behaviors.reduce(
+          (sum, beh) => sum + (beh.parameters?.length ?? 0),
+          0,
         );
+        if (totalParams > 0) {
+          parts.push(
+            lang === 'zh'
+              ? `${totalParams} 项参数`
+              : `${totalParams} param${totalParams > 1 ? 's' : ''}`,
+          );
+        }
+      } else {
+        const paramCount = node.fields.relatedParameters?.length ?? 0;
+        if (node.fields.relatedBehavior) {
+          parts.push(lang === 'zh' ? '含行为' : 'Behavior');
+        }
+        if (paramCount > 0) {
+          parts.push(
+            lang === 'zh' ? `${paramCount} 项参数` : `${paramCount} param${paramCount > 1 ? 's' : ''}`,
+          );
+        }
+      }
+      const sp = node.fields.challengeSpawning;
+      if (sp) {
+        if (sp.frequency === 'once') {
+          parts.push(lang === 'zh' ? '出现1次' : 'Once');
+        } else {
+          parts.push(
+            lang === 'zh'
+              ? `每${sp.intervalSec}s · 上限${sp.maxAlive}`
+              : `Every ${sp.intervalSec}s · Max ${sp.maxAlive}`,
+          );
+        }
       }
     } else if (node.kind === 'action') {
       const ctrl = resolveActionControl(node);
@@ -1881,22 +2188,87 @@ export function DesignBoard({
       const paramCount = node.fields.relatedParameters?.length ?? 0;
       if (paramCount > 0) {
         parts.push(
-          lang === 'zh' ? `${paramCount} 项参数` : `${paramCount} param${paramCount > 1 ? 's' : ''}`,
+          lang === 'zh'
+            ? `${paramCount} 项动作参数`
+            : `${paramCount} action param${paramCount > 1 ? 's' : ''}`,
         );
       }
     } else if (node.kind === 'outcome') {
-      const ruleCount = node.fields.relatedProperties?.length ?? 0;
-      if (ruleCount > 0) {
-        parts.push(
-          lang === 'zh' ? `${ruleCount} 项属性变化` : `${ruleCount} prop${ruleCount > 1 ? 's' : ''}`,
-        );
+      const assetMap = new Map(assetItems.map((a) => [a.id, a]));
+      const cat = resolveOutcomeCategory(node);
+      if (cat === 'adding') {
+        if (resolveOutcomeAddingKind(node) === 'behavior') {
+          const targetId =
+            node.fields.outcomeChangingAssetId ??
+            node.promptInput?.outcomeChangingTargetAssetId;
+          const targetAsset = targetId ? assetMap.get(targetId) : undefined;
+          if (targetAsset) {
+            parts.push(targetAsset.name);
+          }
+          const behSummary = formatOutcomeBehaviorSummary(
+            node.fields.outcomeBehaviorChange
+              ? { ...node.fields.outcomeBehaviorChange, mode: 'add' }
+              : undefined,
+            targetAsset,
+            lang,
+          );
+          if (behSummary) parts.push(behSummary);
+        } else {
+          const panelMsgCount = Object.values(node.fields.outcomePanelMessages ?? {}).filter(
+            (m) => m.trim().length > 0,
+          ).length;
+          if (panelMsgCount > 0) {
+            parts.push(
+              lang === 'zh'
+                ? `${panelMsgCount} 条面板信息`
+                : `${panelMsgCount} panel message${panelMsgCount > 1 ? 's' : ''}`,
+            );
+          }
+        }
+      } else if (cat === 'changing') {
+        const targetId =
+          node.fields.outcomeChangingAssetId ??
+          node.promptInput?.outcomeChangingTargetAssetId;
+        const targetAsset = targetId ? assetMap.get(targetId) : undefined;
+        if (targetAsset) {
+          parts.push(targetAsset.name);
+        }
+        const changingKind = node.promptInput?.outcomeChangingKind ?? 'appearance';
+        if (changingKind === 'behavior') {
+          const behSummary = formatOutcomeBehaviorSummary(
+            node.fields.outcomeBehaviorChange,
+            targetAsset,
+            lang,
+          );
+          if (behSummary) parts.push(behSummary);
+        } else if (changingKind === 'spawning') {
+          const spawnSummary = formatOutcomeSpawningSummary(
+            node.fields.outcomeSpawningChange,
+            lang,
+          );
+          if (spawnSummary) parts.push(spawnSummary);
+        } else {
+          const appMode = node.fields.outcomeAppearanceMode ?? 'state';
+          if (appMode === 'effects') {
+            const fxCount = (node.fields.outcomeVisualEffects ?? []).filter((f) => f.enabled).length;
+            if (fxCount > 0) {
+              parts.push(lang === 'zh' ? `${fxCount} 项特效` : `${fxCount} effect${fxCount > 1 ? 's' : ''}`);
+            }
+          } else if (node.fields.outcomeTargetStateId && targetAsset) {
+            const stName = targetAsset.states.find((st: { id: string; name: string }) => st.id === node.fields.outcomeTargetStateId)?.name;
+            if (stName) parts.push(`→ ${stName}`);
+          }
+        }
+      } else {
+        const ruleCount = node.fields.relatedProperties?.length ?? 0;
+        if (ruleCount > 0) {
+          parts.push(
+            lang === 'zh' ? `${ruleCount} 项属性变化` : `${ruleCount} prop${ruleCount > 1 ? 's' : ''}`,
+          );
+        }
       }
-      const paramCount = node.fields.relatedParameters?.length ?? 0;
-      if (paramCount > 0) {
-        parts.push(
-          lang === 'zh' ? `${paramCount} 项参数` : `${paramCount} param${paramCount > 1 ? 's' : ''}`,
-        );
-      }
+    } else if (node.kind === 'flow-control') {
+      parts.push(formatFlowControlSummary(resolveFlowControlConfig(node), lang));
     }
 
     return parts;
@@ -1907,12 +2279,11 @@ export function DesignBoard({
   const renderCard = (node: BoardNode) => {
     const meta = NODE_CATALOG[node.kind];
     const dim = getNodeDimensions(node);
-    const kindLabel = node.kind==='outcome' ? (node.promptInput?.outcomeMode==='visual' ? (lang==='zh'?'视觉变化':'Visual outcome') : (lang==='zh'?'属性变化':'Property outcome')) : lang === 'zh' ? meta.labelZh : meta.labelEn;
+    const kindLabel = lang === 'zh' ? meta.labelZh : meta.labelEn;
     const placeholderText = lang === 'zh' ? meta.placeholderZh : meta.placeholderEn;
     const isGroup = node.kind === 'group';
     const isDraft = node.kind === 'draft';
     const isSelected = selectedNodeId === node.id;
-    const isComboMember = comboFrames.some((frame) => isActionInsideComboFrame(node, frame));
     const isMultiSelected = node.kind === 'action' && multiSelectedActionIds.includes(node.id);
     const isPlaying = activePlaySet.has(node.id);
     const depth = getNodeDepth(node.id, nodeMap);
@@ -1944,6 +2315,8 @@ export function DesignBoard({
       const reusedCount = groupDefCounts.get(groupDefId) ?? 1;
       const isReusedInstance = reusedCount > 1;
       const isCopyMenuOpen = groupCopyMenuId === node.id;
+      const isPropMenuOpen = groupPropMenuId === node.id;
+      const groupProperties = node.properties ?? [];
       const hasGroupNote = Boolean(node.note.trim());
       const summaryParts: string[] = [];
       if (cardCount > 0) {
@@ -1983,9 +2356,10 @@ export function DesignBoard({
             width: `${dim.width}px`,
             height: `${dim.height}px`,
             borderColor: groupBorder,
-            zIndex: isCopyMenuOpen
-              ? 42
-              : node.collapsed
+            zIndex:
+              isCopyMenuOpen || isPropMenuOpen
+                ? 42
+                : node.collapsed
                 ? isDragging
                   ? 36
                   : 18 + depth
@@ -2024,8 +2398,9 @@ export function DesignBoard({
                 onClick={(e) => {
                   e.stopPropagation();
                   setGroupCopyMenuId(null);
+                  setGroupPropMenuId(null);
                   setEditingEdgeId(null);
-                  setEdgeContextMenu(null);
+                  setEdgeFormatMenu(null);
                   setEditingGroupInfo({ id: node.id, focusField: 'code' });
                   onSelectNode(node.id);
                 }}
@@ -2070,6 +2445,7 @@ export function DesignBoard({
                   onClick={(e) => {
                     e.stopPropagation();
                     setGroupCopyMenuId(null);
+                    setGroupPropMenuId(null);
                     onSelectNode(node.id);
                     setEditingNodeId(node.id);
                   }}
@@ -2093,7 +2469,6 @@ export function DesignBoard({
             </div>
 
             <div className="flex items-center gap-0.5 shrink-0">
-              <button title={lang==='zh'?'移除这个分组，保留内部卡片':'Remove this group; keep its cards'} aria-label={lang==='zh'?'移除分组':'Remove group'} onClick={e=>{e.stopPropagation();onDeleteNode(node.id);}} className="p-1.5 rounded hover:bg-red-50 text-slate-400 hover:text-red-600"><Trash2 className="w-3.5 h-3.5"/></button>
               {hasPlayingChild && (
                 <span className="text-[10px] font-bold text-[#B45309] mr-1 whitespace-nowrap">
                   · {t.playingNow}
@@ -2105,8 +2480,9 @@ export function DesignBoard({
                 onClick={(e) => {
                   e.stopPropagation();
                   setGroupCopyMenuId(null);
+                  setGroupPropMenuId(null);
                   setEditingEdgeId(null);
-                  setEdgeContextMenu(null);
+                  setEdgeFormatMenu(null);
                   setEditingGroupInfo({ id: node.id, focusField: 'note' });
                   onSelectNode(node.id);
                 }}
@@ -2121,20 +2497,121 @@ export function DesignBoard({
                 <span>{t.groupDescLabel}</span>
               </button>
 
-              <button type="button" aria-pressed={Boolean(node.stageTemplate)}
-                title={lang === 'zh' ? '可复用舞台玩法' : 'Reusable stage mechanism'}
-                onPointerDown={event => event.stopPropagation()}
-                onClick={event => { event.stopPropagation(); onToggleStageTemplate(node.id); }}
-                className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px] aria-pressed:bg-slate-200">
-                {lang === 'zh' ? '舞台模板' : 'Stage template'}
-              </button>
-              <button type="button" aria-pressed={Boolean(node.stageResetOnEntry)}
-                title={lang === 'zh' ? '进入场景时重置分数、生命和属性' : 'Reset score, HP, and properties on scene entry'}
-                onPointerDown={event => event.stopPropagation()}
-                onClick={event => { event.stopPropagation(); onToggleStageReset(node.id); }}
-                className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px] aria-pressed:bg-slate-200">
-                {lang === 'zh' ? '入场重置' : 'Reset on entry'}
-              </button>
+              {/* Group Property Entry & Quick List Popover */}
+              <div className="relative" data-card-popover="true">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setGroupCopyMenuId(null);
+                    setEditingEdgeId(null);
+                    setEdgeFormatMenu(null);
+                    onSelectNode(node.id);
+                    if (groupProperties.length === 0) {
+                      setGroupPropMenuId(null);
+                      setGroupPropModal({ mode: 'add', groupId: node.id });
+                    } else {
+                      setGroupPropMenuId((prev) => (prev === node.id ? null : node.id));
+                    }
+                  }}
+                  title={t.groupPropertyAddTitle}
+                  aria-label={t.groupPropertyAddTitle}
+                  aria-expanded={isPropMenuOpen}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    isPropMenuOpen
+                      ? 'bg-[#14244B] text-white'
+                      : groupProperties.length > 0
+                        ? 'bg-[#EFF6FF] text-[#0369A1] hover:bg-[#DBEAFE]'
+                        : 'text-[#64748B] hover:text-[#14244B] hover:bg-[#F1F5F9]'
+                  }`}
+                >
+                  <Database className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>{t.groupPropertyLabel}</span>
+                  {groupProperties.length > 0 && (
+                    <span className="font-mono text-[10px] tabular-nums opacity-85">
+                      {groupProperties.length}
+                    </span>
+                  )}
+                </button>
+
+                {isPropMenuOpen && (
+                  <div
+                    data-card-popover="true"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute right-0 top-full mt-1.5 w-64 bg-white rounded-xl border border-[#CBD5E1] shadow-[0_14px_34px_rgba(20,36,75,0.2)] p-1.5 space-y-1 z-50"
+                  >
+                    <div className="px-2 py-1 flex items-center justify-between text-[10.5px] font-bold text-[#64748B]">
+                      <span>{t.groupPropertyLabel}</span>
+                      <span className="font-mono tabular-nums">{groupProperties.length}</span>
+                    </div>
+
+                    <div className="max-h-48 overflow-y-auto divide-y divide-[#F1F5F9]">
+                      {groupProperties.map((prop) => (
+                        <div
+                          key={prop.id}
+                          className="px-2 py-1.5 flex items-center justify-between gap-2 hover:bg-[#F8FAFC] rounded-lg"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-semibold text-[#14244B] truncate">
+                              {prop.name}
+                            </div>
+                            <div className="text-[10.5px] font-mono text-[#64748B] truncate">
+                              {formatVariableValue(prop, prop.initialValue, lang)}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setGroupPropMenuId(null);
+                                setGroupPropModal({
+                                  mode: 'edit',
+                                  groupId: node.id,
+                                  variable: prop,
+                                });
+                              }}
+                              title={st.editProp}
+                              aria-label={st.editProp}
+                              className="w-6 h-6 rounded-md text-[#94A3B8] hover:text-[#14244B] hover:bg-[#F1F5F9] flex items-center justify-center transition-colors cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onDeleteVariable('group', node.id, prop.id);
+                                if (groupProperties.length <= 1) {
+                                  setGroupPropMenuId(null);
+                                }
+                              }}
+                              title={st.deleteProp}
+                              aria-label={st.deleteProp}
+                              className="w-6 h-6 rounded-md text-[#94A3B8] hover:text-[#DC2626] hover:bg-[#FEF2F2] flex items-center justify-center transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="pt-1 border-t border-[#F1F5F9]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGroupPropMenuId(null);
+                          setGroupPropModal({ mode: 'add', groupId: node.id });
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-[#14244B] hover:bg-[#1E3468] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{t.groupPropertyAddBtn}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
 
               {/* Copy as New vs Linked Reuse Popover */}
               <div className="relative" data-card-popover="true">
@@ -2143,7 +2620,8 @@ export function DesignBoard({
                   onClick={(e) => {
                     e.stopPropagation();
                     setEditingEdgeId(null);
-                    setEdgeContextMenu(null);
+                    setEdgeFormatMenu(null);
+                    setGroupPropMenuId(null);
                     setGroupCopyMenuId((prev) => (prev === node.id ? null : node.id));
                     onSelectNode(node.id);
                   }}
@@ -2231,11 +2709,26 @@ export function DesignBoard({
                 )}
               </div>
 
+              <button type="button" aria-pressed={Boolean(node.stageTemplate)}
+                title={lang === 'zh' ? '可复用舞台玩法' : 'Reusable stage mechanism'}
+                onPointerDown={event => event.stopPropagation()}
+                onClick={event => { event.stopPropagation(); onToggleStageTemplate(node.id); }}
+                className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px] aria-pressed:bg-slate-200">
+                {lang === 'zh' ? '舞台模板' : 'Stage template'}
+              </button>
+              <button type="button" aria-pressed={Boolean(node.stageResetOnEntry)}
+                title={lang === 'zh' ? '进入场景时重置分数、生命和属性' : 'Reset score, HP, and properties on scene entry'}
+                onPointerDown={event => event.stopPropagation()}
+                onClick={event => { event.stopPropagation(); onToggleStageReset(node.id); }}
+                className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px] aria-pressed:bg-slate-200">
+                {lang === 'zh' ? '入场重置' : 'Reset on entry'}
+              </button>
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   setGroupCopyMenuId(null);
+                  setGroupPropMenuId(null);
                   onToggleGroupCollapse(node.id);
                   onSelectNode(node.id);
                 }}
@@ -2250,12 +2743,14 @@ export function DesignBoard({
                 )}
               </button>
 
-              {isReusedInstance && (
+              {isReusedInstance ? (
                 <button
                   type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     setGroupCopyMenuId(null);
+                    setGroupPropMenuId(null);
                     if (editingGroupInfo?.id === node.id) setEditingGroupInfo(null);
                     onRemoveReusedPlacement(node.id);
                   }}
@@ -2264,6 +2759,24 @@ export function DesignBoard({
                   className="w-6 h-6 rounded-md text-[#64748B] hover:text-[#DC2626] hover:bg-[#FEF2F2] flex items-center justify-center transition-colors cursor-pointer"
                 >
                   <X className="w-3 h-3" aria-hidden="true" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setGroupCopyMenuId(null);
+                    setGroupPropMenuId(null);
+                    if (editingNodeId === node.id) setEditingNodeId(null);
+                    if (editingGroupInfo?.id === node.id) setEditingGroupInfo(null);
+                    onDeleteNode(node.id);
+                  }}
+                  title={t.groupDeleteKeepCards}
+                  aria-label={t.groupDeleteKeepCards}
+                  className="w-6 h-6 rounded-md text-[#64748B] hover:text-[#DC2626] hover:bg-[#FEF2F2] flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" aria-hidden="true" />
                 </button>
               )}
             </div>
@@ -2338,7 +2851,7 @@ export function DesignBoard({
               e.preventDefault();
               setAddMenuOpen(false);
               setEditingEdgeId(null);
-              setEdgeContextMenu(null);
+              setEdgeFormatMenu(null);
               onSelectNode(node.id);
               setResizingGroupId(node.id);
               groupResizeRef.current = {
@@ -2486,16 +2999,23 @@ export function DesignBoard({
     }
 
     const isEditingDraft = isDraft && editingNodeId === node.id;
-    const isExpanded = meta.isPlayable && expandedNodeId === node.id;
+    const isFlowControl = node.kind === 'flow-control';
+    const isExpanded = meta.isPlayable && !isFlowControl && expandedNodeId === node.id;
     const isDragging = draggingNodeId === node.id;
     const isConnectSource = connectingFromId === node.id;
     const isConnectCandidate = Boolean(
       meta.isPlayable &&
-        ((isConnectMode && !connectingFrom) ||
-          (connectingFrom?.kind === 'node' && connectingFrom.nodeId !== node.id) ||
-          connectingFrom?.kind === 'air' ||
-          (connectingFrom?.kind === 'shared-condition' &&
-            edgeMap.get(connectingFrom.sourceEdgeId)?.fromId !== node.id)),
+        (isFlowControl
+          ? (connectingFrom?.kind === 'node' &&
+              nodeMap.get(connectingFrom.nodeId)?.kind === 'group') ||
+            (connectingFrom?.kind === 'shared-condition' &&
+              nodeMap.get(edgeMap.get(connectingFrom.sourceEdgeId)?.fromId ?? '')?.kind ===
+                'group')
+          : (isConnectMode && !connectingFrom) ||
+            (connectingFrom?.kind === 'node' && connectingFrom.nodeId !== node.id) ||
+            connectingFrom?.kind === 'air' ||
+            (connectingFrom?.kind === 'shared-condition' &&
+              edgeMap.get(connectingFrom.sourceEdgeId)?.fromId !== node.id)),
     );
 
     const cardWidth = isExpanded ? CARD_EXPANDED_WIDTH : dim.width;
@@ -2529,14 +3049,25 @@ export function DesignBoard({
       : [];
 
     const summaryParts = meta.isPlayable ? getCompactCardSummary(node) : [];
+    const isInComboFrame =
+      node.kind === 'action' &&
+      getComboFramesForAction(node.id, nodes, comboFrames).length > 0;
+
+    const isSelfContainedOutcome =
+      node.kind === 'outcome' &&
+      resolveOutcomeCategory(node) === 'adding' &&
+      resolveOutcomeAddingKind(node) === 'appearance';
+    const isSelfContainedCard = isSelfContainedOutcome || isFlowControl;
+    const canShowExpandedPanel = isExpanded && !isSelfContainedCard;
+    const expandedScrollMaxHeight = Math.max(
+      180,
+      Math.min(440, Math.floor((boardSize.height - 48) / Math.max(0.6, zoom)) - 74),
+    );
 
     return (
       <div
         key={node.id}
-        ref={(element) => {
-          if (element) actionCardElements.current.set(node.id, element);
-          else actionCardElements.current.delete(node.id);
-        }}
+        data-board-node-id={node.id}
         onPointerDown={(e) => handleNodePointerDown(node, e)}
         onPointerUp={(e) => handleTargetCardPointerUp(node, e)}
         onContextMenu={(e) => handleActionContextMenu(node, e)}
@@ -2552,7 +3083,11 @@ export function DesignBoard({
           width: `${cardWidth}px`,
           minHeight: `${dim.height}px`,
           backgroundColor: meta.surfaceBg,
-          borderColor: isMultiSelected ? '#0EA5E9' : activeBorderColor,
+          borderColor: isPlaying
+            ? activeBorderColor
+            : isMultiSelected || isInComboFrame
+              ? '#0EA5E9'
+              : activeBorderColor,
         }}
         className={`pointer-events-auto absolute ${meta.shapeClass} ${
           isDraft ? 'border border-dashed' : 'border-2'
@@ -2580,7 +3115,7 @@ export function DesignBoard({
             backgroundColor: meta.headerBg,
             borderBottomColor: isDraft ? '#CBD5E1' : meta.borderColor,
           }}
-          className={`px-3 py-1.5 border-b flex items-center justify-between gap-2 ${meta.headerShapeClass}`}
+          className={`px-3 py-1.5 border-b flex items-center justify-between gap-2 shrink-0 ${meta.headerShapeClass}`}
         >
           <div className="flex items-center gap-1.5 min-w-0">
             {renderKindIcon(node.kind, meta.accentColor)}
@@ -2590,10 +3125,10 @@ export function DesignBoard({
             >
               {isDraft ? t.draftBadge : kindLabel}
             </span>
-            {(isMultiSelected || isComboMember) && (
+            {(isMultiSelected || isInComboFrame) && (
               <span className="inline-flex items-center gap-0.5 px-1.5 py-0.25 rounded-full bg-[#0284C7] text-white text-[9.5px] font-bold shrink-0">
                 <Check className="w-2.5 h-2.5" aria-hidden="true" />
-                {isComboMember && <span>Combo</span>}
+                {isInComboFrame && !isMultiSelected && <span>{t.comboEnclosedBadge}</span>}
               </span>
             )}
           </div>
@@ -2604,7 +3139,7 @@ export function DesignBoard({
                 · {t.playingNow}
               </span>
             )}
-            {meta.isPlayable && (
+            {meta.isPlayable && !isFlowControl && (
               <button
                 type="button"
                 onClick={(e) => {
@@ -2662,87 +3197,112 @@ export function DesignBoard({
         </div>
 
         {/* Front Face: Structured 5-Card Authoring OR Draft Sticky */}
-        {meta.isPlayable ? (
-          <>
-            <CardPromptFront
-              lang={lang}
-              node={node}
-              assetItems={assetItems}
-              scopedVariables={scopedVariables}
-              autoFocus={freshFocusNodeId === node.id}
-              onUpdateNode={onUpdateNode}
-              onUpdateNodeField={onUpdateNodeField}
-            />
-
-            {/* Compact Unboxed Summary & Expand Strip */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setEditingEdgeId(null);
-                  setExpandedNodeId(isExpanded ? null : node.id);
-                  onSelectNode(node.id);
-                }}
-                style={
-                  !isExpanded && isSpeechBubble
-                    ? { backgroundColor: speechTailFill }
-                    : undefined
+        {meta.isPlayable ? (() => {
+          const frontFace = (
+            <>
+              <CardPromptFront
+                lang={lang}
+                node={node}
+                nodes={nodes}
+                edges={edges}
+                assetItems={assetItems}
+                scopedVariables={scopedVariables}
+                autoFocus={freshFocusNodeId === node.id}
+                onUpdateNode={onUpdateNode}
+                onUpdateNodeField={onUpdateNodeField}
+                onCreateAsset={onCreateAsset}
+                onOpenAssetEditor={onOpenAssetEditor}
+                onOpenNewPropertyModal={(onCreated) =>
+                  setQuickNewPropModal({ onCreated })
                 }
-                className={`w-full px-3 py-1.5 border-t border-black/8 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
-                  isExpanded
-                    ? 'bg-white/95 text-[#14244B]'
-                    : isSpeechBubble
-                      ? 'text-[#475569] hover:brightness-[0.98]'
-                      : 'bg-white/45 hover:bg-white/80 text-[#475569]'
-                } ${!isExpanded ? 'rounded-b-[inherit]' : ''}`}
-              >
-                <span className={`text-[10.5px] text-[#64748B] truncate ${placementCounts[node.id] ? 'max-w-[35%]' : ''}`}>
-                  {summaryParts.length > 0 ? summaryParts.join(' · ') : t.autoMappedTag}
-                </span>
-                <span className="inline-flex items-center gap-0.5 text-[10.5px] font-semibold text-[#14244B] whitespace-nowrap shrink-0">
-                  <span>{isExpanded ? t.collapseCard : t.expandCard}</span>
-                  {isExpanded ? (
-                    <ChevronUp className="w-3 h-3" aria-hidden="true" />
-                  ) : (
-                    <ChevronDown className="w-3 h-3" aria-hidden="true" />
-                  )}
-                </span>
-              </button>
+              />
+
+              {/* Compact Unboxed Summary & Expand Strip (Hidden for self-contained cards like Outcome 'New Assets -> Appearance' and Flow Control) */}
+              {!isSelfContainedCard && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setEditingEdgeId(null);
+                    setExpandedNodeId(isExpanded ? null : node.id);
+                    onSelectNode(node.id);
+                  }}
+                  style={
+                    !isExpanded && isSpeechBubble
+                      ? { backgroundColor: speechTailFill }
+                      : undefined
+                  }
+                  className={`w-full px-3 py-1.5 border-t border-black/8 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+                    isExpanded
+                      ? 'bg-white/95 text-[#14244B]'
+                      : isSpeechBubble
+                        ? 'text-[#475569] hover:brightness-[0.98]'
+                        : 'bg-white/45 hover:bg-white/80 text-[#475569]'
+                  } ${!isExpanded ? 'rounded-b-[inherit]' : ''}`}
+                >
+                  <span className="text-[10.5px] text-[#64748B] truncate">
+                    {summaryParts.length > 0 ? summaryParts.join(' · ') : t.autoMappedTag}
+                  </span>
+                  <span className="inline-flex items-center gap-0.5 text-[10.5px] font-semibold text-[#14244B] whitespace-nowrap shrink-0">
+                    <span>{isExpanded ? t.collapseCard : t.expandCard}</span>
+                    {isExpanded ? (
+                      <ChevronUp className="w-3 h-3" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3" aria-hidden="true" />
+                    )}
+                  </span>
+                </button>
+              )}
               {!!placementCounts[node.id] && <button type="button"
                 className="absolute right-[5rem] top-1/2 -translate-y-1/2 text-[10.5px] text-[#2563EB] underline whitespace-nowrap"
                 onPointerDown={event => event.stopPropagation()}
                 onClick={event => { event.stopPropagation(); onLocateStage(node.id); }}>
                 {placementCounts[node.id]} {lang === 'zh' ? '个实例' : placementCounts[node.id] === 1 ? 'instance' : 'instances'}
               </button>}
-            </div>
+            </>
+          );
 
-            {/* In-Place Widened Floating Expanded Attributes Panel */}
-            {isExpanded && (
-              <div className="rounded-b-[inherit] overflow-visible">
-                <CardExpandedPanel
-                  lang={lang}
-                  node={node}
-                  assetItems={assetItems}
-                  scopedVariables={scopedVariables}
-                  numericParameters={focusTarget?.nodeId === node.id ? numericStageParameters : numericBoardParameters}
-                  onUpdateNode={onUpdateNode}
-                  onUpdateNodeField={onUpdateNodeField}
-                  onResetAutoFields={onResetNodeAutoFields}
-                  onEnableChoiceOrdering={(entry) => {
-                    onUpdateVariable(entry.scope, entry.assetId, {
-                      ...entry.variable,
-                      ordered: true,
-                    });
-                  }}
-                  onCollapse={() => setExpandedNodeId(null)}
-                />
-              </div>
-            )}
-          </>
-        ) : (
+          if (canShowExpandedPanel) {
+            const scopedNumericParams = collectScopedNumericParameters(
+              node.id,
+              nodes,
+              edges,
+            );
+            return (
+              <CardExpandedPanel
+                lang={lang}
+                node={node}
+                nodes={nodes}
+                assetItems={assetItems}
+                scopedVariables={scopedVariables}
+                numericParameters={focusTarget?.nodeId === node.id && stageContext ? [...numericStageParameters, ...scopedNumericParams] : scopedNumericParams}
+                maxBodyHeight={expandedScrollMaxHeight}
+                frontSlot={frontFace}
+                onUpdateNode={onUpdateNode}
+                onUpdateNodeField={onUpdateNodeField}
+                onResetAutoFields={onResetNodeAutoFields}
+                onEnableChoiceOrdering={(entry) => {
+                  onUpdateVariable(entry.scope, entry.assetId, {
+                    ...entry.variable,
+                    ordered: true,
+                  });
+                }}
+                onAddAssetState={onAddAssetState}
+                onCreateAsset={onCreateAsset}
+                onOpenAssetEditor={onOpenAssetEditor}
+                onOpenNewPropertyModal={(onCreated) =>
+                  setQuickNewPropModal({ onCreated })
+                }
+                onCollapse={() => setExpandedNodeId(null)}
+              />
+            );
+          }
+
+          return frontFace;
+        })() : (
           <div
-            className="px-3.5 py-2.5 flex-1 flex flex-col justify-center"
+            data-card-scroll="true"
+            className="px-3.5 py-2.5 flex-1 flex flex-col justify-center max-h-[260px] overflow-y-auto overscroll-contain [scrollbar-width:thin] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-[#CBD5E1]"
             onClick={(e) => {
               if (!isEditingDraft && !node.note.trim() && !connectingFromId) {
                 e.stopPropagation();
@@ -2897,8 +3457,8 @@ export function DesignBoard({
     );
   };
 
-  const contextMenuEdge = edgeContextMenu
-    ? edgeMap.get(edgeContextMenu.edgeId) ?? null
+  const formatMenuEdge = edgeFormatMenu
+    ? edgeMap.get(edgeFormatMenu.edgeId) ?? null
     : null;
   const contextMenuNode = nodeContextMenu
     ? nodeMap.get(nodeContextMenu.nodeId) ?? null
@@ -2917,7 +3477,7 @@ export function DesignBoard({
       }}
       onContextMenu={(e) => {
         if (e.target === e.currentTarget) {
-          setEdgeContextMenu(null);
+          setEdgeFormatMenu(null);
           setNodeContextMenu(null);
         }
       }}
@@ -3066,7 +3626,7 @@ export function DesignBoard({
               const isHovered =
                 hoveredEdgeId === edge.id ||
                 editingEdgeId === edge.id ||
-                edgeContextMenu?.edgeId === edge.id;
+                edgeFormatMenu?.edgeId === edge.id;
               const hasCond = Boolean(
                 edge.condition?.trim() || edge.conditionGroup?.clauses.length,
               );
@@ -3109,10 +3669,12 @@ export function DesignBoard({
                   }}
                   onClick={(e) => {
                     if (isConnectingActive) return;
-                    e.stopPropagation();
-                    handleEdgeContextMenu(edge, e);
+                    handleEdgeFormatClick(edge, e);
                   }}
-                  onContextMenu={(e) => handleEdgeConditionContextMenu(edge, e)}
+                  onContextMenu={(e) => {
+                    if (isConnectingActive) return;
+                    handleEdgeConditionRightClick(edge, e);
+                  }}
                   className={`pointer-events-auto ${isConnectingActive ? '' : 'cursor-pointer'}`}
                 >
                   <path d={path} fill="none" stroke="transparent" strokeWidth="20" />
@@ -3203,7 +3765,7 @@ export function DesignBoard({
               (i) =>
                 hoveredEdgeId === i.edge.id ||
                 editingEdgeId === i.edge.id ||
-                edgeContextMenu?.edgeId === i.edge.id,
+                edgeFormatMenu?.edgeId === i.edge.id,
             );
             const trunkStroke = anyActive
               ? '#F59E0B'
@@ -3227,10 +3789,12 @@ export function DesignBoard({
                   }}
                   onClick={(e) => {
                     if (isConnectingActive) return;
-                    e.stopPropagation();
-                    handleEdgeContextMenu(primaryItem.edge, e);
+                    handleEdgeFormatClick(primaryItem.edge, e);
                   }}
-                  onContextMenu={(e) => handleEdgeConditionContextMenu(primaryItem.edge, e)}
+                  onContextMenu={(e) => {
+                    if (isConnectingActive) return;
+                    handleEdgeConditionRightClick(primaryItem.edge, e);
+                  }}
                   className={`pointer-events-auto ${isConnectingActive ? '' : 'cursor-pointer'}`}
                 >
                   <path d={trunkPath} fill="none" stroke="transparent" strokeWidth="20" />
@@ -3277,7 +3841,7 @@ export function DesignBoard({
                   const isBranchHovered =
                     hoveredEdgeId === item.edge.id ||
                     editingEdgeId === item.edge.id ||
-                    edgeContextMenu?.edgeId === item.edge.id;
+                    edgeFormatMenu?.edgeId === item.edge.id;
                   const branchStroke = isBranchActive
                     ? '#F59E0B'
                     : isBranchLocated
@@ -3307,10 +3871,12 @@ export function DesignBoard({
                       }}
                       onClick={(e) => {
                         if (isConnectingActive) return;
-                        e.stopPropagation();
-                        handleEdgeContextMenu(item.edge, e);
+                        handleEdgeFormatClick(item.edge, e);
                       }}
-                      onContextMenu={(e) => handleEdgeConditionContextMenu(item.edge, e)}
+                      onContextMenu={(e) => {
+                        if (isConnectingActive) return;
+                        handleEdgeConditionRightClick(item.edge, e);
+                      }}
                       className={`pointer-events-auto ${isConnectingActive ? '' : 'cursor-pointer'}`}
                     >
                       <path d={path} fill="none" stroke="transparent" strokeWidth="20" />
@@ -3408,7 +3974,7 @@ export function DesignBoard({
             e.stopPropagation();
             setAddMenuOpen(false);
             setEditingEdgeId(null);
-            setEdgeContextMenu(null);
+            setEdgeFormatMenu(null);
             setDraggingComboId(frame.id);
             comboDragRef.current = {
               id: frame.id,
@@ -3425,7 +3991,7 @@ export function DesignBoard({
             e.preventDefault();
             setAddMenuOpen(false);
             setEditingEdgeId(null);
-            setEdgeContextMenu(null);
+            setEdgeFormatMenu(null);
             setResizingComboId(frame.id);
             comboResizeRef.current = {
               id: frame.id,
@@ -3552,13 +4118,26 @@ export function DesignBoard({
         {/* Render Groups, Experience Cards & Draft Stickies */}
         {visibleNodesSorted.map(renderCard)}
 
+        {/* Invisible Midpoint Anchors for Guidance Popovers on Every Connection */}
+        {computedEdges.map(({ edge, midX, midY }) => (
+          <div
+            key={`edge-anchor-${edge.id}`}
+            data-guidance-edge-id={edge.id}
+            style={{
+              left: `${Math.round(midX)}px`,
+              top: `${Math.round(midY)}px`,
+            }}
+            className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 w-5 h-5"
+          />
+        ))}
+
         {/* Condition & Hover Relationship Chips on Connections */}
         {computedEdges.map(({ edge, edgeType, from, to, midX, midY, isLoop, isEntry }) => {
           if (groupedEdgeIdSet.has(edge.id)) return null;
           const isAssoc = edgeType === 'association';
           const isEditing = editingEdgeId === edge.id;
           const isActive = activePlayEdgeSet.has(edge.id);
-          const isHovered = hoveredEdgeId === edge.id || edgeContextMenu?.edgeId === edge.id;
+          const isHovered = hoveredEdgeId === edge.id || edgeFormatMenu?.edgeId === edge.id;
           const hasCondition = Boolean(
             edge.condition?.trim() || edge.conditionGroup?.clauses.length,
           );
@@ -3571,11 +4150,13 @@ export function DesignBoard({
               ? t.edgeFlowEntryTag
               : isLoop
                 ? t.edgeFlowLoopTag
-                : from?.kind === 'action' && to.kind === 'outcome'
-                  ? t.edgeFlowActionOutcomeTag
-                  : from?.kind === 'group' || to.kind === 'group'
-                    ? t.edgeFlowGroupTag
-                    : t.edgeFlowHoverTag;
+                : to.kind === 'flow-control'
+                  ? t.edgeFlowControlTag
+                  : from?.kind === 'action' && to.kind === 'outcome'
+                    ? t.edgeFlowActionOutcomeTag
+                    : from?.kind === 'group' || to.kind === 'group'
+                      ? t.edgeFlowGroupTag
+                      : t.edgeFlowHoverTag;
 
           const firstKind = edge.conditionGroup?.clauses[0]?.kind;
 
@@ -3591,7 +4172,7 @@ export function DesignBoard({
                 setHoveredEdgeId((prev) => (prev === edge.id ? null : prev))
               }
               onPointerDown={(e) => e.stopPropagation()}
-              onContextMenu={(e) => handleEdgeConditionContextMenu(edge, e)}
+              onContextMenu={(e) => handleEdgeConditionRightClick(edge, e)}
               className={`pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1 ${
                 isEditing ? 'z-40' : 'z-35'
               }`}
@@ -3600,7 +4181,11 @@ export function DesignBoard({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleEdgeContextMenu(edge, e);
+                  if (hasCondition) {
+                    openEdgeConditionEditor(edge);
+                  } else {
+                    handleEdgeFormatClick(edge, e);
+                  }
                 }}
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white border text-[11px] font-semibold shadow-xs transition-all whitespace-nowrap cursor-pointer ${
                   isEditing
@@ -3679,7 +4264,7 @@ export function DesignBoard({
                   aria-label={t.menuShareBranchBtn}
                   onClick={(e) => {
                     e.stopPropagation();
-                    setEdgeContextMenu(null);
+                    setEdgeFormatMenu(null);
                     setEditingEdgeId(null);
                     setConnectingFrom({
                       kind: 'shared-condition',
@@ -3706,7 +4291,7 @@ export function DesignBoard({
           const isActive = items.some((i) => activePlayEdgeSet.has(i.edge.id));
           const isLocated = items.some((i) => highlightedEdgeId === i.edge.id);
           const isHovered = items.some(
-            (i) => hoveredEdgeId === i.edge.id || edgeContextMenu?.edgeId === i.edge.id,
+            (i) => hoveredEdgeId === i.edge.id || edgeFormatMenu?.edgeId === i.edge.id,
           );
           const firstKind = primaryEdge.conditionGroup?.clauses[0]?.kind;
           const hasCond = Boolean(
@@ -3725,7 +4310,7 @@ export function DesignBoard({
                 setHoveredEdgeId((prev) => (prev === primaryEdge.id ? null : prev))
               }
               onPointerDown={(e) => e.stopPropagation()}
-              onContextMenu={(e) => handleEdgeConditionContextMenu(primaryEdge, e)}
+              onContextMenu={(e) => handleEdgeConditionRightClick(primaryEdge, e)}
               className={`pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1 ${
                 isEditing ? 'z-40' : 'z-35'
               }`}
@@ -3734,7 +4319,7 @@ export function DesignBoard({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleEdgeContextMenu(primaryEdge, e);
+                  openEdgeConditionEditor(primaryEdge);
                 }}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border text-[11px] font-semibold shadow-sm transition-all whitespace-nowrap cursor-pointer ${
                   isEditing
@@ -3772,7 +4357,7 @@ export function DesignBoard({
                 aria-label={t.menuShareBranchBtn}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setEdgeContextMenu(null);
+                  setEdgeFormatMenu(null);
                   setEditingEdgeId(null);
                   setConnectingFrom({
                     kind: 'shared-condition',
@@ -3851,6 +4436,25 @@ export function DesignBoard({
                 onLinkEdgeToSharedCondition(targetComputed.edge.id, donorEdgeId);
                 setEditingEdgeId(null);
               }}
+              onStartShareBranch={
+                targetComputed.edgeType === 'flow'
+                  ? () => {
+                      const hx = sharedGroup ? sharedGroup.hubX : targetComputed.midX;
+                      const hy = sharedGroup ? sharedGroup.hubY : targetComputed.midY;
+                      setEditingEdgeId(null);
+                      setConnectingFrom({
+                        kind: 'shared-condition',
+                        sourceEdgeId: targetComputed.edge.id,
+                        hubX: hx,
+                        hubY: hy,
+                      });
+                      setConnectPointerWorld({ x: hx, y: hy });
+                    }
+                  : undefined
+              }
+              onOpenNewPropertyModal={(onCreated) =>
+                setQuickNewPropModal({ onCreated })
+              }
               onClear={() => {
                 onUpdateEdgeCondition(targetComputed.edge.id, '', undefined);
                 setEditingEdgeId(null);
@@ -3890,28 +4494,26 @@ export function DesignBoard({
         );
       })()}
 
-      {/* Screen-Space Edge Context Menu: 1) Line Format vs 2) Optional Condition */}
-      {edgeContextMenu && contextMenuEdge && (() => {
-        const ctxEdgeType = resolveEdgeType(contextMenuEdge, nodeMap);
-        const isAssocEdge = ctxEdgeType === 'association';
-        const isEntryEdge = contextMenuEdge.fromId === null;
-        const hasCtxCondition = Boolean(
-          contextMenuEdge.condition?.trim() ||
-            contextMenuEdge.conditionGroup?.clauses.length,
-        );
+      {/* Left-Click Edge Format-Only Popover (Right-Click directly opens Condition Editor) */}
+      {edgeFormatMenu && formatMenuEdge && (() => {
+        const fmtEdgeType = resolveEdgeType(formatMenuEdge, nodeMap);
+        const isAssocEdge = fmtEdgeType === 'association';
+        const isEntryEdge = formatMenuEdge.fromId === null;
         return (
           <div
             data-board-overlay="true"
             style={{
-              left: `${Math.max(12, Math.min(Math.max(12, boardSize.width - 284), edgeContextMenu.x))}px`,
-              top: `${Math.max(12, Math.min(Math.max(12, boardSize.height - 320), edgeContextMenu.y))}px`,
+              left: `${Math.max(12, Math.min(Math.max(12, boardSize.width - 268), edgeFormatMenu.x))}px`,
+              top: `${Math.max(12, Math.min(Math.max(12, boardSize.height - 200), edgeFormatMenu.y))}px`,
             }}
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
-            onContextMenu={(e) => e.preventDefault()}
-            className="absolute z-50 w-[272px] bg-white rounded-xl border border-[#CBD5E1] shadow-[0_14px_34px_rgba(20,36,75,0.2)] p-2 space-y-2"
+            onContextMenu={(e) => {
+              e.preventDefault();
+              handleEdgeConditionRightClick(formatMenuEdge, e);
+            }}
+            className="absolute z-50 w-[256px] bg-white rounded-xl border border-[#CBD5E1] shadow-[0_14px_34px_rgba(20,36,75,0.2)] p-2 space-y-2"
           >
-            {/* Section 1: Line Format */}
             <div className="space-y-1">
               <div className="px-1 text-[10.5px] font-bold uppercase tracking-wider text-[#64748B]">
                 {t.menuSectionFormat}
@@ -3923,8 +4525,9 @@ export function DesignBoard({
                     type="button"
                     onClick={() => {
                       if (!isAssocEdge) {
-                        onUpdateEdgeType(contextMenuEdge.id, 'association');
+                        onUpdateEdgeType(formatMenuEdge.id, 'association');
                       }
+                      setEdgeFormatMenu(null);
                     }}
                     className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors flex items-center gap-2.5 cursor-pointer ${
                       isAssocEdge
@@ -3985,8 +4588,9 @@ export function DesignBoard({
                     type="button"
                     onClick={() => {
                       if (isAssocEdge) {
-                        onUpdateEdgeType(contextMenuEdge.id, 'flow');
+                        onUpdateEdgeType(formatMenuEdge.id, 'flow');
                       }
+                      setEdgeFormatMenu(null);
                     }}
                     className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors flex items-center gap-2.5 cursor-pointer ${
                       !isAssocEdge
@@ -4067,8 +4671,8 @@ export function DesignBoard({
             <button
               type="button"
               onClick={() => {
-                onDeleteEdge(contextMenuEdge.id);
-                setEdgeContextMenu(null);
+                onDeleteEdge(formatMenuEdge.id);
+                setEdgeFormatMenu(null);
               }}
               className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-semibold text-[#DC2626] hover:bg-[#FEF2F2] flex items-center gap-1.5 transition-colors cursor-pointer"
             >
@@ -4182,53 +4786,533 @@ export function DesignBoard({
         );
       })()}
 
-      {/* Centralized Groups Directory Panel */}
-      {groupDirectoryOpen && (
-        <GroupDirectoryPanel
+      {/* Unified Directory Drawer (Merges Groups & Properties into one tabbed Directory) */}
+      {(groupDirectoryOpen || stateManagerOpen) && (() => {
+        const activeDirTab: 'groups' | 'properties' = stateManagerOpen
+          ? 'properties'
+          : 'groups';
+        const closeDirectory = () => {
+          setGroupDirectoryOpen(false);
+          onToggleStateManager(false);
+        };
+        return (
+          <div
+            data-board-overlay="true"
+            role="dialog"
+            aria-label={t.directoryBtn}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute top-16 left-3 right-3 bottom-14 z-40 bg-white/98 backdrop-blur-xs rounded-2xl border border-[#CBD5E1] shadow-[0_20px_50px_rgba(20,36,75,0.18)] flex flex-col overflow-hidden pointer-events-auto"
+          >
+            {/* Unified Directory Top Bar */}
+            <div className="px-4 py-2.5 bg-[#F8FAFC] border-b border-[#E2E8F0] flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="inline-flex items-center gap-1.5 font-display text-sm font-bold text-[#14244B] whitespace-nowrap">
+                  <ListOrdered className="w-4 h-4 text-[#475569] shrink-0" aria-hidden="true" />
+                  <span>{t.directoryBtn}</span>
+                </span>
+
+                <div className="inline-flex items-center p-0.5 bg-[#E2E8F0]/75 rounded-lg gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleStateManager(false);
+                      setGroupDirectoryOpen(true);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      activeDirTab === 'groups'
+                        ? 'bg-white text-[#14244B] shadow-xs'
+                        : 'text-[#64748B] hover:text-[#14244B]'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{t.groupsDirBtn}</span>
+                    <span className="font-mono text-[10.5px] tabular-nums opacity-75">
+                      {groupCountTotal}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGroupDirectoryOpen(false);
+                      onToggleStateManager(true);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      activeDirTab === 'properties'
+                        ? 'bg-white text-[#14244B] shadow-xs'
+                        : 'text-[#64748B] hover:text-[#14244B]'
+                    }`}
+                  >
+                    <Database className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{st.toolbarBtn}</span>
+                    <span className="font-mono text-[10.5px] tabular-nums opacity-75">
+                      {scopedVariables.length}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={closeDirectory}
+                title={t.groupDirClose}
+                aria-label={t.groupDirClose}
+                className="w-8 h-8 rounded-lg text-[#64748B] hover:text-[#14244B] hover:bg-[#E2E8F0]/60 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            {activeDirTab === 'groups' ? (
+              <GroupDirectoryPanel
+                embedded
+                lang={lang}
+                nodes={nodes}
+                edges={edges}
+                onClose={closeDirectory}
+                onAddGroup={() => {
+                  closeDirectory();
+                  handleAddKindInViewport('group');
+                }}
+                onUpdateGroupInfo={(id, groupCode, title, note) =>
+                  onUpdateNode(id, { groupCode, title, note })
+                }
+                onToggleGroupCollapse={onToggleGroupCollapse}
+                onLocateGroup={(id) => onLocateBoardReference({ nodeId: id })}
+                onUngroupDefinition={onUngroupDefinition}
+                onDeleteGroupDefinition={onDeleteGroupDefinition}
+              />
+            ) : (
+              <StateManagerPanel
+                embedded
+                lang={lang}
+                assetItems={assetItems}
+                scopedVariables={scopedVariables}
+                nodes={nodes}
+                edges={edges}
+                onClose={closeDirectory}
+                onAddGlobalVariable={onAddGlobalVariable}
+                onAddGroupProperty={onAddGroupProperty}
+                onAddAssetProperty={onAddAssetProperty}
+                onUpdateVariable={onUpdateVariable}
+                onMoveVariableScope={onMoveVariableScope}
+                onDeleteVariable={onDeleteVariable}
+                onUpdatePlayValue={onUpdatePlayValue}
+                onApplyPlayToInitial={onApplyPlayToInitial}
+                onResetPlayValue={onResetPlayValue}
+                onResetAllPlayValues={onResetAllPlayValues}
+                onJumpToAssetProperty={onJumpToAssetProperty}
+                onLocateBoardReference={onLocateBoardReference}
+              />
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Group Property Add / Edit Modal */}
+      {groupPropModal && (() => {
+        const targetGroup = nodeMap.get(groupPropModal.groupId);
+        if (!targetGroup || targetGroup.kind !== 'group') return null;
+        const groupLabel =
+          targetGroup.title.trim() ||
+          resolveGroupCode(targetGroup, nodes) ||
+          t.groupUntitled;
+        const existingNames = (targetGroup.properties ?? []).map((p) => p.name);
+        return (
+          <PropertyEditorModal
+            lang={lang}
+            scopeLabel={groupLabel}
+            initialVariable={groupPropModal.mode === 'edit' ? groupPropModal.variable : null}
+            existingNames={existingNames}
+            allowScopeSelect={false}
+            onClose={() => setGroupPropModal(null)}
+            onSave={(variable) => {
+              if (groupPropModal.mode === 'add') {
+                onAddGroupProperty(targetGroup.id, variable);
+              } else {
+                onUpdateVariable('group', targetGroup.id, variable);
+              }
+              setGroupPropModal(null);
+            }}
+          />
+        );
+      })()}
+
+      {/* Shared "+ New Property" Modal opened from Outcome Property dropdowns (same flow as Manage Properties) */}
+      {quickNewPropModal && (
+        <PropertyEditorModal
           lang={lang}
-          nodes={nodes}
-          edges={edges}
-          onClose={() => setGroupDirectoryOpen(false)}
-          onAddGroup={() => handleAddKindInViewport('group')}
-          onUpdateGroupInfo={(id, groupCode, title, note) =>
-            onUpdateNode(id, { groupCode, title, note })
-          }
-          onToggleGroupCollapse={onToggleGroupCollapse}
-          onLocateGroup={(id) => onLocateBoardReference({ nodeId: id })}
-          onUngroupDefinition={onUngroupDefinition}
-          onDeleteGroupDefinition={onDeleteGroupDefinition}
+          scopeLabel={COPY[lang].studio.states.scopeGlobal}
+          initialVariable={null}
+          existingNames={quickPropExistingNamesByScope.global ?? []}
+          allowScopeSelect
+          initialScopeKey="global"
+          groupOptions={quickPropEligibleGroups}
+          assetOptions={quickPropEligibleAssets}
+          existingNamesByScope={quickPropExistingNamesByScope}
+          onClose={() => setQuickNewPropModal(null)}
+          onSave={(variable, targetScope) => {
+            let createdEntry: ScopedStateVariable;
+            if (targetScope.scope === 'global') {
+              onAddGlobalVariable(variable);
+              createdEntry = {
+                scope: 'global',
+                variable,
+                fullKey: variable.name,
+                playValue: variable.initialValue,
+                isDirty: false,
+              };
+            } else if (targetScope.scope === 'group') {
+              onAddGroupProperty(targetScope.groupId, variable);
+              const groupName =
+                quickPropEligibleGroups.find((g) => g.id === targetScope.groupId)?.name ??
+                t.groupUntitled;
+              createdEntry = {
+                scope: 'group',
+                groupId: targetScope.groupId,
+                groupName,
+                variable,
+                fullKey: `${groupName}.${variable.name}`,
+                playValue: variable.initialValue,
+                isDirty: false,
+              };
+            } else {
+              onAddAssetProperty(targetScope.assetId, variable);
+              const asset = assetItems.find((a) => a.id === targetScope.assetId);
+              const assetName = asset?.name ?? targetScope.assetId;
+              createdEntry = {
+                scope: 'asset',
+                assetId: targetScope.assetId,
+                assetName,
+                assetCategoryId: asset?.categoryId,
+                variable,
+                fullKey: `${assetName}.${variable.name}`,
+                playValue: variable.initialValue,
+                isDirty: false,
+              };
+            }
+            quickNewPropModal.onCreated?.(createdEntry);
+            setQuickNewPropModal(null);
+          }}
         />
       )}
 
-      {/* Floating Categorized Properties Panel (scoped strictly over Design Board so right Play stays visible!) */}
-      {stateManagerOpen && (
-        <StateManagerPanel
-          lang={lang}
-          assetItems={assetItems}
-          scopedVariables={scopedVariables}
-          nodes={nodes}
-          edges={edges}
-          onClose={() => onToggleStateManager(false)}
-          onAddGlobalVariable={onAddGlobalVariable}
-          onAddAssetProperty={onAddAssetProperty}
-          onUpdateVariable={onUpdateVariable}
-          onMoveVariableScope={onMoveVariableScope}
-          onDeleteVariable={onDeleteVariable}
-          onUpdatePlayValue={onUpdatePlayValue}
-          onApplyPlayToInitial={onApplyPlayToInitial}
-          onResetPlayValue={onResetPlayValue}
-          onResetAllPlayValues={onResetAllPlayValues}
-          onJumpToAssetProperty={onJumpToAssetProperty}
-          onLocateBoardReference={onLocateBoardReference}
-        />
+      {/* Non-blocking Board Validation Toast (e.g. Group-only Flow Control rule) */}
+      {boardNotice && (
+        <div
+          role="status"
+          className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-50 px-3 py-1.5 rounded-xl bg-[#581C87]/95 text-white text-xs font-semibold shadow-lg border border-[#C084FC]/50 flex items-center gap-1.5 max-w-[90%]"
+        >
+          <GitBranch className="w-3.5 h-3.5 text-[#E9D5FF] shrink-0" aria-hidden="true" />
+          <span className="truncate">{boardNotice}</span>
+        </div>
       )}
 
-      {/* Responsive Bottom Board Toolbars (never overlap or clip on narrower viewports) */}
-      <div className="pointer-events-none absolute inset-x-3 bottom-3 z-40 flex flex-wrap items-end justify-between gap-2">
-        {/* Left: Board Authoring Toolbelt */}
-        <div className="relative pointer-events-auto max-w-full">
+      {/* Top Floating Icon-Only Design Board Toolbar (Miro / FigJam style with dark hover tooltips) */}
+      <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-40 max-w-[calc(100%-24px)]">
+        <div
+          data-board-overlay="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="relative pointer-events-auto"
+        >
+          <div className="flex items-center gap-1 bg-white/95 backdrop-blur-xs rounded-2xl border border-[#E2E8F0] shadow-[0_8px_24px_rgba(15,23,42,0.10)] px-1.5 py-1.5">
+            {/* 1. Add Card Menu */}
+            <div className="relative group/tool">
+              <button
+                type="button"
+                onClick={() => setAddMenuOpen((v) => !v)}
+                aria-label={t.addMenu}
+                aria-expanded={addMenuOpen}
+                className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B] ${
+                  guidanceHighlightButtons.includes('add-card') && !addMenuOpen
+                    ? 'bg-[#0EA5E9] hover:bg-[#0284C7] text-white ring-4 ring-[#38BDF8]/75 shadow-[0_0_22px_rgba(56,189,248,0.7)] animate-pulse'
+                    : addMenuOpen
+                      ? 'bg-[#14244B] text-white shadow-xs'
+                      : 'bg-[#14244B] hover:bg-[#1E3468] text-white'
+                }`}
+              >
+                <Plus className="w-4 h-4" aria-hidden="true" />
+              </button>
+              {guidanceHighlightButtons.includes('add-card') && !addMenuOpen ? (
+                <div className="pointer-events-none absolute top-full left-1/2 -translate-x-1/2 mt-2.5 z-50 whitespace-nowrap">
+                  <div className="relative px-2.5 py-1 rounded-lg bg-[#0EA5E9] text-white text-[11px] font-bold shadow-lg">
+                    <span className="absolute -top-1 left-1/2 -translate-x-1/2 w-2 h-2 bg-[#0EA5E9] rotate-45" />
+                    <span className="relative">
+                      {lang === 'zh' ? '点这里添加卡片' : 'Add cards here'}
+                    </span>
+                  </div>
+                </div>
+              ) : !addMenuOpen ? (
+                <div className="pointer-events-none opacity-0 group-hover/tool:opacity-100 transition-opacity duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-2 z-50 w-48">
+                  <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
+                    <span className={STUDIO_TOOLTIP_ARROW_TOP} />
+                    <span className={`relative ${STUDIO_TOOLTIP_TITLE}`}>{t.addMenu}</span>
+                    <span className={`relative ${STUDIO_TOOLTIP_DESC}`}>
+                      {lang === 'zh'
+                        ? '添加剧情、挑战、动作、结果或灵感卡片到画板。'
+                        : 'Place a new story, challenge, action, outcome, or idea card on the board.'}
+                    </span>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            {/* 2. Add Group Menu (Group Box + Flow Control) */}
+            <div className="relative group/tool">
+              <button
+                type="button"
+                onClick={() =>
+                  setOpenToolbarMenu((prev) => (prev === 'group' ? null : 'group'))
+                }
+                aria-label={t.addGroupBtn}
+                aria-expanded={addGroupMenuOpen}
+                className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B] ${
+                  addGroupMenuOpen
+                    ? 'bg-[#14244B] text-white shadow-xs'
+                    : 'text-[#334155] hover:text-[#14244B] hover:bg-[#F1F5F9]'
+                }`}
+              >
+                <Layers className="w-4 h-4" aria-hidden="true" />
+              </button>
+              {!addGroupMenuOpen && (
+                <div className="pointer-events-none opacity-0 group-hover/tool:opacity-100 transition-opacity duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-2 z-50 w-48">
+                  <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
+                    <span className={STUDIO_TOOLTIP_ARROW_TOP} />
+                    <span className={`relative ${STUDIO_TOOLTIP_TITLE}`}>{t.addGroupBtn}</span>
+                    <span className={`relative ${STUDIO_TOOLTIP_DESC}`}>
+                      {lang === 'zh'
+                        ? '用容器把相关卡片编成关卡/机制组，或添加流程控制。'
+                        : 'Organize cards into a Group container or add Flow Control.'}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {/* Add Group Popover: Group Box + Flow Control */}
+              {addGroupMenuOpen && (
+                <div className="absolute top-full left-0 mt-2 w-48 bg-white rounded-xl border border-[#E2E8F0] shadow-[0_14px_34px_rgba(20,36,75,0.16)] p-1.5 space-y-0.5 z-50">
+                  <div className="relative group/item">
+                    <button
+                      type="button"
+                      onClick={() => handleAddKindInViewport('group')}
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[#F1F5F9] flex items-center gap-2.5 transition-colors cursor-pointer"
+                    >
+                      <span className="w-5 h-4 rounded-[4px] border-2 border-[#64748B] bg-[#F8FAFC] shrink-0 flex items-center justify-center">
+                        <Layers className="w-2.5 h-2.5 text-[#334155]" aria-hidden="true" />
+                      </span>
+                      <span className="text-xs font-semibold text-[#14244B] truncate">
+                        {t.groupBoxItem}
+                      </span>
+                    </button>
+                    <div className="pointer-events-none opacity-0 group-hover/item:opacity-100 transition-opacity duration-150 absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-60 w-max max-w-[220px]">
+                      <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
+                        <span className={STUDIO_TOOLTIP_ARROW_LEFT} />
+                        <span className="relative">{t.groupBoxHint}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="relative group/item">
+                    <button
+                      type="button"
+                      onClick={() => handleAddKindInViewport('flow-control')}
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[#FAF5FF] flex items-center gap-2.5 transition-colors cursor-pointer"
+                    >
+                      <span
+                        className="w-5 h-4 rounded-[5px] border-2 shrink-0 flex items-center justify-center"
+                        style={{
+                          backgroundColor: NODE_CATALOG['flow-control'].surfaceBg,
+                          borderColor: NODE_CATALOG['flow-control'].borderColor,
+                        }}
+                      >
+                        <GitBranch
+                          className="w-2.5 h-2.5"
+                          style={{ color: NODE_CATALOG['flow-control'].accentColor }}
+                          aria-hidden="true"
+                        />
+                      </span>
+                      <span className="text-xs font-semibold text-[#581C87] truncate">
+                        {lang === 'zh'
+                          ? NODE_CATALOG['flow-control'].labelZh
+                          : NODE_CATALOG['flow-control'].labelEn}
+                      </span>
+                    </button>
+                    <div className="pointer-events-none opacity-0 group-hover/item:opacity-100 transition-opacity duration-150 absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-60 w-max max-w-[230px]">
+                      <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
+                        <span className={STUDIO_TOOLTIP_ARROW_LEFT} />
+                        <span className="relative">
+                          {lang === 'zh'
+                            ? NODE_CATALOG['flow-control'].shortHintZh
+                            : NODE_CATALOG['flow-control'].shortHintEn}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 3. Add Combo Frame */}
+            <div className="relative group/tool">
+              <button
+                type="button"
+                onClick={() => {
+                  setAddMenuOpen(false);
+                  handleAddComboFrameInViewport();
+                }}
+                aria-label={t.addComboBtn}
+                className="w-9 h-9 rounded-xl text-[#0369A1] hover:bg-[#F0F9FF] flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 14 14"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <rect
+                    x="1.5"
+                    y="1.5"
+                    width="11"
+                    height="11"
+                    rx="2.5"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeDasharray="3 2"
+                  />
+                </svg>
+              </button>
+              <div className="pointer-events-none opacity-0 group-hover/tool:opacity-100 transition-opacity duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-2 z-50 w-48">
+                <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
+                  <span className={STUDIO_TOOLTIP_ARROW_TOP} />
+                  <span className={`relative ${STUDIO_TOOLTIP_TITLE}`}>{t.addComboBtn}</span>
+                  <span className={`relative ${STUDIO_TOOLTIP_DESC}`}>
+                    {lang === 'zh'
+                      ? '框住多张 Action 卡，让玩家能同时组合触发它们。'
+                      : 'Frame multiple Action cards so players can combine them together.'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* 4. Connect Tool */}
+            <div className="relative group/tool">
+              <button
+                type="button"
+                data-guidance-anchor="connect-btn"
+                disabled={nodes.filter((n) => NODE_CATALOG[n.kind].isPlayable).length < 1}
+                onClick={() => {
+                  setAddMenuOpen(false);
+                  if (isConnectingActive) {
+                    exitConnectMode();
+                  } else {
+                    setIsConnectMode(true);
+                    setConnectingFrom(null);
+                    setConnectPointerWorld(null);
+                    portDragRef.current = null;
+                    airDragRef.current = null;
+                  }
+                }}
+                aria-label={isConnectingActive ? t.cancelConnect : t.connectMode}
+                aria-pressed={isConnectingActive}
+                className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B] ${
+                  isConnectingActive
+                    ? 'bg-[#2563EB] text-white cursor-pointer shadow-xs'
+                    : guidanceHighlightButtons.includes('connect') &&
+                        nodes.filter((n) => NODE_CATALOG[n.kind].isPlayable).length >= 1
+                      ? 'bg-[#FEF3C7] text-[#B45309] ring-4 ring-[#F59E0B]/85 shadow-[0_0_22px_rgba(245,158,11,0.6)] animate-pulse cursor-pointer'
+                      : nodes.filter((n) => NODE_CATALOG[n.kind].isPlayable).length < 1
+                        ? 'text-[#CBD5E1] cursor-not-allowed'
+                        : 'text-[#334155] hover:text-[#14244B] hover:bg-[#F1F5F9] cursor-pointer'
+                }`}
+              >
+                <GitCommitHorizontal className="w-4 h-4" aria-hidden="true" />
+              </button>
+              <div className="pointer-events-none opacity-0 group-hover/tool:opacity-100 transition-opacity duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-2 z-50 w-48">
+                <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
+                  <span className={STUDIO_TOOLTIP_ARROW_TOP} />
+                  <span className={`relative ${STUDIO_TOOLTIP_TITLE}`}>
+                    {isConnectingActive ? t.cancelConnect : t.connectMode}
+                  </span>
+                  <span className={`relative ${STUDIO_TOOLTIP_DESC}`}>
+                    {lang === 'zh'
+                      ? '在卡片之间拉线，建立操控关联或触发下一步结果。'
+                      : 'Draw lines between cards to link controls or trigger outcomes.'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div aria-hidden="true" className="w-px h-5 bg-[#E2E8F0] mx-0.5" />
+
+            {/* 5. Unified Directory (Groups + Properties) */}
+            <div className="relative group/tool">
+              <button
+                type="button"
+                onClick={() => {
+                  setAddMenuOpen(false);
+                  if (groupDirectoryOpen || stateManagerOpen) {
+                    setGroupDirectoryOpen(false);
+                    onToggleStateManager(false);
+                  } else if (groupCountTotal === 0 && scopedVariables.length > 0) {
+                    onToggleStateManager(true);
+                  } else {
+                    setGroupDirectoryOpen(true);
+                  }
+                }}
+                aria-label={t.directoryTip}
+                aria-pressed={groupDirectoryOpen || stateManagerOpen}
+                className={`relative w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B] ${
+                  groupDirectoryOpen || stateManagerOpen
+                    ? 'bg-[#14244B] text-white shadow-xs'
+                    : guidanceHighlightButtons.includes('directory')
+                      ? 'bg-[#E0F2FE] text-[#0369A1] ring-4 ring-[#38BDF8]/80 shadow-[0_0_20px_rgba(56,189,248,0.65)] animate-pulse'
+                      : dirtyVarCount > 0
+                        ? 'bg-[#FFFBEB] text-[#B45309] hover:bg-[#FEF3C7]'
+                        : 'text-[#334155] hover:text-[#14244B] hover:bg-[#F1F5F9]'
+                }`}
+              >
+                <ListOrdered className="w-4 h-4" aria-hidden="true" />
+                {groupCountTotal + scopedVariables.length > 0 && (
+                  <span
+                    className={`absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full font-mono text-[9px] font-bold flex items-center justify-center leading-none ${
+                      groupDirectoryOpen || stateManagerOpen
+                        ? 'bg-[#38BDF8] text-[#0F172A]'
+                        : 'bg-[#E2E8F0] text-[#334155]'
+                    }`}
+                  >
+                    {groupCountTotal + scopedVariables.length}
+                  </span>
+                )}
+              </button>
+              {guidanceHighlightButtons.includes('directory') &&
+              !(groupDirectoryOpen || stateManagerOpen) ? (
+                <div className="pointer-events-none absolute top-full left-1/2 -translate-x-1/2 mt-2.5 z-50 whitespace-nowrap">
+                  <div className="relative px-2.5 py-1 rounded-lg bg-[#0EA5E9] text-white text-[11px] font-bold shadow-lg">
+                    <span className="absolute -top-1 left-1/2 -translate-x-1/2 w-2 h-2 bg-[#0EA5E9] rotate-45" />
+                    <span className="relative">
+                      {lang === 'zh' ? '这里查看属性' : 'Properties live here'}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="pointer-events-none opacity-0 group-hover/tool:opacity-100 transition-opacity duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-2 z-50 w-48">
+                  <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
+                    <span className={STUDIO_TOOLTIP_ARROW_TOP} />
+                    <span className={`relative ${STUDIO_TOOLTIP_TITLE}`}>{t.directoryTip}</span>
+                    <span className={`relative ${STUDIO_TOOLTIP_DESC}`}>
+                      {lang === 'zh'
+                        ? '集中查看和管理所有机制组与游戏属性。'
+                        : 'View and manage all Groups and game Properties in one place.'}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Add Card Dropdown (3 categories: Text Card, Interactive Card, Brainstorm Card; hover tooltips for descriptions) */}
           {addMenuOpen && (
-            <div className="absolute bottom-full left-0 mb-2 w-64 max-w-[calc(100vw-2rem)] max-h-[min(430px,calc(100vh-170px))] overflow-y-auto bg-white rounded-xl border border-[#E2E8F0] shadow-[0_14px_34px_rgba(20,36,75,0.16)] p-2 space-y-2">
+            <div className="absolute top-full left-0 mt-2 w-52 bg-white rounded-xl border border-[#E2E8F0] shadow-[0_14px_34px_rgba(20,36,75,0.16)] p-2 space-y-2 z-50">
               <div>
                 <div className="px-2 pb-1 text-[10px] font-bold text-[#B45309] tracking-wide">
                   {t.groupNarrative}
@@ -4236,37 +5320,40 @@ export function DesignBoard({
                 <div className="space-y-0.5">
                   {NARRATIVE_KINDS.map((kind) => {
                     const meta = NODE_CATALOG[kind];
+                    const hint = lang === 'zh' ? meta.shortHintZh : meta.shortHintEn;
                     return (
-                      <button
-                        key={kind}
-                        type="button"
-                        onClick={() => handleAddKindInViewport(kind)}
-                        className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-[#FFFBEB] flex items-center gap-2.5 transition-colors cursor-pointer"
-                      >
-                        <svg
-                          aria-hidden="true"
-                          width="20"
-                          height="18"
-                          viewBox="0 0 20 18"
-                          className="shrink-0"
+                      <div key={kind} className="relative group/item">
+                        <button
+                          type="button"
+                          onClick={() => handleAddKindInViewport(kind)}
+                          className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-[#FFFBEB] flex items-center gap-2.5 transition-colors cursor-pointer"
                         >
-                          <path
-                            d="M 4 1.5 H 16 A 2.5 2.5 0 0 1 18.5 4 V 11 A 2.5 2.5 0 0 1 16 13.5 H 9.5 L 5 16.5 L 5.5 13.5 H 4 A 2.5 2.5 0 0 1 1.5 11 V 4 A 2.5 2.5 0 0 1 4 1.5 Z"
-                            fill={meta.surfaceBg}
-                            stroke={meta.borderColor}
-                            strokeWidth="1.8"
-                            strokeLinejoin="round"
-                          />
-                        </svg>
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-[#14244B] truncate">
+                          <svg
+                            aria-hidden="true"
+                            width="20"
+                            height="18"
+                            viewBox="0 0 20 18"
+                            className="shrink-0"
+                          >
+                            <path
+                              d="M 4 1.5 H 16 A 2.5 2.5 0 0 1 18.5 4 V 11 A 2.5 2.5 0 0 1 16 13.5 H 9.5 L 5 16.5 L 5.5 13.5 H 4 A 2.5 2.5 0 0 1 1.5 11 V 4 A 2.5 2.5 0 0 1 4 1.5 Z"
+                              fill={meta.surfaceBg}
+                              stroke={meta.borderColor}
+                              strokeWidth="1.8"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                          <span className="text-xs font-semibold text-[#14244B] truncate">
                             {lang === 'zh' ? meta.labelZh : meta.labelEn}
-                          </div>
-                          <div className="text-[10.5px] text-[#64748B] truncate">
-                            {lang === 'zh' ? meta.shortHintZh : meta.shortHintEn}
+                          </span>
+                        </button>
+                        <div className="pointer-events-none opacity-0 group-hover/item:opacity-100 transition-opacity duration-150 absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-60 w-max max-w-[220px]">
+                          <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
+                            <span className={STUDIO_TOOLTIP_ARROW_LEFT} />
+                            <span className="relative">{hint}</span>
                           </div>
                         </div>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -4279,32 +5366,34 @@ export function DesignBoard({
                 <div className="space-y-0.5">
                   {GAMEPLAY_KINDS.map((kind) => {
                     const meta = NODE_CATALOG[kind];
+                    const hint = lang === 'zh' ? meta.shortHintZh : meta.shortHintEn;
                     return (
-                      <button
-                        key={kind}
-                        type="button"
-                        onClick={() => handleAddKindInViewport(kind)}
-                        className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-[#F0F9FF] flex items-center gap-2.5 transition-colors cursor-pointer"
-                      >
-                        <span
-                          className="w-5 h-4 rounded-[3px] border-2 shrink-0"
-                          style={{
-                            backgroundColor: meta.surfaceBg,
-                            borderColor: meta.borderColor,
-                          }}
-                        />
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-[#14244B] truncate">
+                      <div key={kind} className="relative group/item">
+                        <button
+                          type="button"
+                          onClick={() => handleAddKindInViewport(kind)}
+                          className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-[#F0F9FF] flex items-center gap-2.5 transition-colors cursor-pointer"
+                        >
+                          <span
+                            className="w-5 h-4 rounded-[3px] border-2 shrink-0"
+                            style={{
+                              backgroundColor: meta.surfaceBg,
+                              borderColor: meta.borderColor,
+                            }}
+                          />
+                          <span className="text-xs font-semibold text-[#14244B] truncate">
                             {lang === 'zh' ? meta.labelZh : meta.labelEn}
-                          </div>
-                          <div className="text-[10.5px] text-[#64748B] truncate">
-                            {lang === 'zh' ? meta.shortHintZh : meta.shortHintEn}
+                          </span>
+                        </button>
+                        <div className="pointer-events-none opacity-0 group-hover/item:opacity-100 transition-opacity duration-150 absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-60 w-max max-w-[220px]">
+                          <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
+                            <span className={STUDIO_TOOLTIP_ARROW_LEFT} />
+                            <span className="relative">{hint}</span>
                           </div>
                         </div>
-                      </button>
+                      </div>
                     );
                   })}
-                  {(['property','visual'] as const).map(mode=><button key={mode} onClick={()=>handleAddKindInViewport('outcome',mode)} className="w-full text-left px-2 py-2 rounded-lg hover:bg-emerald-50"><div className="text-xs font-semibold text-emerald-800">{mode==='property'?(lang==='zh'?'属性变化':'Property outcome'):(lang==='zh'?'视觉变化':'Visual outcome')}</div><div className="text-[10.5px] text-slate-500">{mode==='property'?(lang==='zh'?'改变一个属性的值':'Change one property value'):(lang==='zh'?'对一个目标施加一种效果':'Apply one effect to one target')}</div></button>)}
                 </div>
               </div>
 
@@ -4312,170 +5401,177 @@ export function DesignBoard({
                 <div className="px-2 pb-1 text-[10px] font-bold text-[#64748B] tracking-wide">
                   {t.groupDraft}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleAddKindInViewport('draft')}
-                  className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-[#F8FAFC] flex items-center gap-2.5 transition-colors cursor-pointer"
-                >
-                  <span
-                    className="w-5 h-4 rounded-[2px] border border-dashed shrink-0"
-                    style={{
-                      backgroundColor: NODE_CATALOG.draft.surfaceBg,
-                      borderColor: NODE_CATALOG.draft.borderColor,
-                    }}
-                  />
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-[#475569] truncate">
+                <div className="relative group/item">
+                  <button
+                    type="button"
+                    onClick={() => handleAddKindInViewport('draft')}
+                    className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-[#F8FAFC] flex items-center gap-2.5 transition-colors cursor-pointer"
+                  >
+                    <span
+                      className="w-5 h-4 rounded-[2px] border border-dashed shrink-0"
+                      style={{
+                        backgroundColor: NODE_CATALOG.draft.surfaceBg,
+                        borderColor: NODE_CATALOG.draft.borderColor,
+                      }}
+                    />
+                    <span className="text-xs font-semibold text-[#475569] truncate">
                       {lang === 'zh'
                         ? NODE_CATALOG.draft.labelZh
                         : NODE_CATALOG.draft.labelEn}
-                    </div>
-                    <div className="text-[10.5px] text-[#94A3B8] truncate">
-                      {lang === 'zh'
-                        ? NODE_CATALOG.draft.shortHintZh
-                        : NODE_CATALOG.draft.shortHintEn}
+                    </span>
+                  </button>
+                  <div className="pointer-events-none opacity-0 group-hover/item:opacity-100 transition-opacity duration-150 absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-60 w-max max-w-[220px]">
+                    <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
+                      <span className={STUDIO_TOOLTIP_ARROW_LEFT} />
+                      <span className="relative">
+                        {lang === 'zh'
+                          ? NODE_CATALOG.draft.shortHintZh
+                          : NODE_CATALOG.draft.shortHintEn}
+                      </span>
                     </div>
                   </div>
-                </button>
+                </div>
               </div>
             </div>
           )}
+        </div>
+      </div>
 
-          <div className="flex flex-wrap items-center gap-1 bg-white/95 backdrop-blur-xs rounded-xl border border-[#E2E8F0] shadow-xs p-1">
+      {/* Top-Right: Editable Game Feeling "North Star" Badge */}
+      {showNorthStar && (
+        <div
+          data-board-overlay="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="pointer-events-none absolute right-3 top-3 z-40 max-w-[min(260px,calc(50%-130px))]"
+        >
+          <div className="relative pointer-events-auto">
+            {northStarOpen && (
+              <div
+                role="dialog"
+                aria-label={lang === 'zh' ? '编辑游戏感觉北极星' : 'Edit Game Feeling North Star'}
+                className="absolute top-full right-0 mt-2 w-[300px] max-w-[calc(100vw-32px)] bg-[#FFFDF7] rounded-2xl border-2 border-[#FCD34D] shadow-[0_18px_44px_rgba(20,36,75,0.22)] p-3.5 space-y-2.5 z-50"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="inline-flex items-center gap-1 text-[11px] font-bold text-[#B45309]">
+                      <Sparkles className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" aria-hidden="true" />
+                      <span>
+                        {lang === 'zh' ? '我的设计北极星 · 游戏感觉' : 'Design North Star · Game Feeling'}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[#64748B] leading-snug">
+                      {lang === 'zh'
+                        ? '希望玩家玩到你的游戏时，感受到怎样的体验？随时可以修改。'
+                        : 'What special feeling do you want players to experience? Edit anytime.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setNorthStarOpen(false)}
+                    aria-label={lang === 'zh' ? '关闭' : 'Close'}
+                    className="w-6 h-6 rounded-lg text-[#94A3B8] hover:text-[#14244B] hover:bg-[#FEF3C7]/60 flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+
+                <input
+                  type="text"
+                  autoFocus
+                  value={northStarDraft}
+                  onChange={(e) => setNorthStarDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      onChangeGameFeeling?.(northStarDraft.trim());
+                      setNorthStarOpen(false);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setNorthStarOpen(false);
+                    }
+                  }}
+                  placeholder={
+                    lang === 'zh'
+                      ? '写下你想让玩家感受到的感觉...'
+                      : 'Write the feeling you want players to experience...'
+                  }
+                  className="w-full px-2.5 py-1.5 text-xs font-semibold text-[#14244B] bg-white border border-[#F59E0B]/60 focus:border-[#D97706] rounded-xl focus:outline-none"
+                />
+
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  {gameFeeling.trim() ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onChangeGameFeeling?.('');
+                        setNorthStarDraft('');
+                        setNorthStarOpen(false);
+                      }}
+                      className="text-[11px] font-semibold text-[#94A3B8] hover:text-[#DC2626] cursor-pointer"
+                    >
+                      {lang === 'zh' ? '清空' : 'Clear'}
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeGameFeeling?.(northStarDraft.trim());
+                      setNorthStarOpen(false);
+                    }}
+                    className="px-3 py-1 rounded-lg bg-[#14244B] hover:bg-[#1E3468] text-white text-[11px] font-bold transition-colors cursor-pointer"
+                  >
+                    {lang === 'zh' ? '保存' : 'Save'}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <button
               type="button"
-              onClick={() => setAddMenuOpen((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#14244B] hover:bg-[#1E3468] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
+              onClick={() => {
+                setNorthStarDraft(gameFeeling);
+                setNorthStarOpen((v) => !v);
+              }}
+              className={`group inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border transition-all cursor-pointer max-w-full ${
+                gameFeeling.trim()
+                  ? 'bg-[#FFFDF7]/95 hover:bg-[#FEFCE8] border-[#FCD34D] text-[#14244B] shadow-[0_6px_18px_rgba(245,158,11,0.16)]'
+                  : 'bg-white/90 hover:bg-[#FFFDF7] border-dashed border-[#F59E0B]/70 text-[#92400E] shadow-xs'
+              }`}
             >
-              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{t.addMenu}</span>
-              <ChevronUp
-                className={`w-3.5 h-3.5 transition-transform ${addMenuOpen ? 'rotate-180' : ''}`}
+              <Sparkles
+                className="w-3.5 h-3.5 text-[#F59E0B] shrink-0"
+                aria-hidden="true"
+              />
+              {gameFeeling.trim() ? (
+                <>
+                  <span className="text-[10px] font-bold uppercase tracking-wide text-[#B45309] shrink-0">
+                    {lang === 'zh' ? '北极星' : 'North Star'}
+                  </span>
+                  <span className="text-xs font-semibold text-[#14244B] truncate">
+                    {gameFeeling.trim()}
+                  </span>
+                </>
+              ) : (
+                <span className="text-[11.5px] font-semibold truncate">
+                  {lang === 'zh'
+                    ? '写下你的游戏感觉...'
+                    : 'Set your game feeling...'}
+                </span>
+              )}
+              <Pencil
+                className="w-3 h-3 text-[#94A3B8] group-hover:text-[#B45309] shrink-0 transition-colors"
                 aria-hidden="true"
               />
             </button>
-
-            <button
-              type="button"
-              onClick={() => handleAddKindInViewport('group')}
-              title={lang === 'zh' ? NODE_CATALOG.group.shortHintZh : NODE_CATALOG.group.shortHintEn}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#F1F5F9] hover:bg-[#E2E8F0] text-[#14244B] border border-[#CBD5E1] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
-            >
-              <Layers className="w-3.5 h-3.5 text-[#334155]" aria-hidden="true" />
-              <span>{t.addGroupBtn}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setAddMenuOpen(false);
-                if (!groupDirectoryOpen && stateManagerOpen) {
-                  onToggleStateManager(false);
-                }
-                setGroupDirectoryOpen((v) => !v);
-              }}
-              aria-pressed={groupDirectoryOpen}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B] ${
-                groupDirectoryOpen
-                  ? 'bg-[#14244B] text-white'
-                  : 'text-[#475569] hover:text-[#14244B] hover:bg-[#F1F5F9]'
-              }`}
-            >
-              <ListOrdered className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{t.groupsDirBtn}</span>
-              {groupCountTotal > 0 && (
-                <span className="font-mono text-[11px] tabular-nums opacity-75">
-                  {groupCountTotal}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleAddComboFrameInViewport}
-              title={t.addComboTitle}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#F0F9FF] hover:bg-[#E0F2FE] text-[#0369A1] border border-[#BAE6FD] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
-            >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 14 14"
-                fill="none"
-                aria-hidden="true"
-                className="shrink-0"
-              >
-                <rect
-                  x="1.5"
-                  y="1.5"
-                  width="11"
-                  height="11"
-                  rx="2.5"
-                  stroke="currentColor"
-                  strokeWidth="1.6"
-                  strokeDasharray="3 2"
-                />
-              </svg>
-              <span>{t.addComboBtn}</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={nodes.filter((n) => NODE_CATALOG[n.kind].isPlayable).length < 1}
-              onClick={() => {
-                setAddMenuOpen(false);
-                if (isConnectingActive) {
-                  exitConnectMode();
-                } else {
-                  setIsConnectMode(true);
-                  setConnectingFrom(null);
-                  setConnectPointerWorld(null);
-                  portDragRef.current = null;
-                  airDragRef.current = null;
-                }
-              }}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B] ${
-                isConnectingActive
-                  ? 'bg-[#2563EB] text-white cursor-pointer'
-                  : nodes.filter((n) => NODE_CATALOG[n.kind].isPlayable).length < 1
-                    ? 'text-[#94A3B8] cursor-not-allowed'
-                    : 'text-[#475569] hover:text-[#14244B] hover:bg-[#F1F5F9] cursor-pointer'
-              }`}
-            >
-              <GitCommitHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{isConnectingActive ? t.cancelConnect : t.connectMode}</span>
-            </button>
-
-            <div aria-hidden="true" className="w-px h-4 bg-[#E2E8F0] mx-0.5" />
-
-            <button
-              type="button"
-              onClick={() => {
-                setAddMenuOpen(false);
-                setGroupDirectoryOpen(false);
-                onToggleStateManager();
-              }}
-              aria-pressed={stateManagerOpen}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B] ${
-                stateManagerOpen
-                  ? 'bg-[#14244B] text-white'
-                  : dirtyVarCount > 0
-                    ? 'bg-[#FFFBEB] text-[#B45309] hover:bg-[#FEF3C7]'
-                    : 'text-[#475569] hover:text-[#14244B] hover:bg-[#F1F5F9]'
-              }`}
-            >
-              <Database className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{st.toolbarBtn}</span>
-              {scopedVariables.length > 0 && (
-                <span className="font-mono text-[11px] tabular-nums opacity-75">
-                  {scopedVariables.length}
-                </span>
-              )}
-            </button>
           </div>
         </div>
+      )}
 
-        {/* Right: Miro Zoom Toolbar */}
-        <div className="pointer-events-auto flex items-center gap-0.5 bg-white/95 backdrop-blur-xs rounded-xl border border-[#E2E8F0] shadow-xs p-1 shrink-0 ml-auto">
+      {/* Bottom-Right: Compact Miro Zoom Toolbar */}
+      <div className="pointer-events-none absolute right-3 bottom-3 z-40 flex items-center">
+        <div className="pointer-events-auto flex items-center gap-0.5 bg-white/95 backdrop-blur-xs rounded-xl border border-[#E2E8F0] shadow-xs p-1 shrink-0">
           <button
             type="button"
             onClick={() => handleZoomStep(-0.15)}

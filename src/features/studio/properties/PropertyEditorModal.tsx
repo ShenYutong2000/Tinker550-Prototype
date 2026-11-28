@@ -8,11 +8,14 @@ import {
   type StateVariable,
   type StateVariableType,
   type StateVariableValue,
+  type TimerDirection,
+  type TimerUnit,
 } from './stateModel';
-import { ScopeCombobox } from './ScopeCombobox';
+import { ScopeCombobox, type ScopeGroupOption } from './ScopeCombobox';
 
 export type PropertyTargetScope =
   | { scope: 'global' }
+  | { scope: 'group'; groupId: string }
   | { scope: 'asset'; assetId: string };
 
 interface PropertyEditorModalProps {
@@ -22,13 +25,14 @@ interface PropertyEditorModalProps {
   existingNames: string[];
   allowScopeSelect?: boolean;
   initialScopeKey?: string;
+  groupOptions?: ScopeGroupOption[];
   assetOptions?: { id: string; name: string; categoryId: AssetCategoryId }[];
   existingNamesByScope?: Record<string, string[]>;
   onSave: (variable: StateVariable, targetScope: PropertyTargetScope) => void;
   onClose: () => void;
 }
 
-const VARIABLE_TYPES: StateVariableType[] = ['number', 'boolean', 'text', 'choice'];
+const VARIABLE_TYPES: StateVariableType[] = ['number', 'boolean', 'text', 'choice', 'timer'];
 
 export function PropertyEditorModal({
   lang,
@@ -37,6 +41,7 @@ export function PropertyEditorModal({
   existingNames,
   allowScopeSelect = false,
   initialScopeKey = 'global',
+  groupOptions = [],
   assetOptions = [],
   existingNamesByScope,
   onSave,
@@ -52,8 +57,12 @@ export function PropertyEditorModal({
   const resolvedScopeLabel = useMemo(() => {
     if (!allowScopeSelect) return scopeLabel;
     if (selectedScopeKey === 'global') return s.scopeGlobal;
+    if (selectedScopeKey.startsWith('group:')) {
+      const gid = selectedScopeKey.slice('group:'.length);
+      return groupOptions.find((g) => g.id === gid)?.name ?? scopeLabel;
+    }
     return assetOptions.find((a) => a.id === selectedScopeKey)?.name ?? scopeLabel;
-  }, [allowScopeSelect, assetOptions, s.scopeGlobal, scopeLabel, selectedScopeKey]);
+  }, [allowScopeSelect, assetOptions, groupOptions, s.scopeGlobal, scopeLabel, selectedScopeKey]);
 
   // Number state
   const [numInitial, setNumInitial] = useState<string>(() =>
@@ -99,6 +108,33 @@ export function PropertyEditorModal({
   const [choiceOrdered, setChoiceOrdered] = useState<boolean>(
     Boolean(initialVariable?.ordered),
   );
+
+  // Timer state
+  const [timerStart, setTimerStart] = useState<string>(() =>
+    initialVariable?.type === 'timer' ? String(initialVariable.initialValue) : '60',
+  );
+  const [timerUnit, setTimerUnit] = useState<TimerUnit>(
+    () => initialVariable?.timerUnit ?? 'seconds',
+  );
+  const [timerDirection, setTimerDirection] = useState<TimerDirection>(
+    () => initialVariable?.timerDirection ?? 'down',
+  );
+  const [hasTimerEnding, setHasTimerEnding] = useState<boolean>(() => {
+    if (initialVariable?.type === 'timer') {
+      return Boolean(initialVariable.hasTimerEnding);
+    }
+    // Count down defaults to ending value enabled (0); count up defaults to unchecked
+    return true;
+  });
+  const [timerEndingStr, setTimerEndingStr] = useState<string>(() => {
+    if (
+      initialVariable?.type === 'timer' &&
+      typeof initialVariable.timerEndingValue === 'number'
+    ) {
+      return String(initialVariable.timerEndingValue);
+    }
+    return '0';
+  });
 
   const [description, setDescription] = useState(initialVariable?.description ?? '');
   const [error, setError] = useState<string | null>(null);
@@ -150,6 +186,8 @@ export function PropertyEditorModal({
         return s.typeText;
       case 'choice':
         return s.typeChoice;
+      case 'timer':
+        return s.typeTimer;
     }
   };
 
@@ -186,6 +224,10 @@ export function PropertyEditorModal({
     let finalHasMax: boolean | undefined;
     let finalMax: number | undefined;
     let finalOptions: string[] | undefined;
+    let finalTimerUnit: TimerUnit | undefined;
+    let finalTimerDirection: TimerDirection | undefined;
+    let finalHasTimerEnding: boolean | undefined;
+    let finalTimerEndingValue: number | undefined;
 
     if (type === 'number') {
       const parsedMin = hasMin ? Number(minStr) : undefined;
@@ -216,6 +258,19 @@ export function PropertyEditorModal({
         hasMax: finalHasMax,
         maxValue: finalMax,
       });
+    } else if (type === 'timer') {
+      const parsedStart = Number(timerStart);
+      finalInitial = Number.isFinite(parsedStart) ? parsedStart : 0;
+      finalTimerUnit = timerUnit;
+      finalTimerDirection = timerDirection;
+      finalHasTimerEnding = hasTimerEnding;
+      if (hasTimerEnding) {
+        const parsedEnd = Number(timerEndingStr);
+        finalTimerEndingValue =
+          timerEndingStr.trim() !== '' && Number.isFinite(parsedEnd)
+            ? parsedEnd
+            : 0;
+      }
     } else if (type === 'boolean') {
       finalInitial = boolInitial;
     } else if (type === 'text') {
@@ -234,20 +289,26 @@ export function PropertyEditorModal({
       name: trimmedName,
       type,
       initialValue: finalInitial,
-      stageParameterId: type === 'number' ? initialVariable?.stageParameterId : undefined,
+      stageParameterId: initialVariable?.stageParameterId,
       hasMin: finalHasMin,
       minValue: finalMin,
       hasMax: finalHasMax,
       maxValue: finalMax,
       options: finalOptions,
       ordered: type === 'choice' ? choiceOrdered : undefined,
+      timerUnit: finalTimerUnit,
+      timerDirection: finalTimerDirection,
+      hasTimerEnding: finalHasTimerEnding,
+      timerEndingValue: finalTimerEndingValue,
       description: description.trim() || undefined,
     };
 
     const targetScope: PropertyTargetScope =
       !allowScopeSelect || selectedScopeKey === 'global'
         ? { scope: 'global' }
-        : { scope: 'asset', assetId: selectedScopeKey };
+        : selectedScopeKey.startsWith('group:')
+          ? { scope: 'group', groupId: selectedScopeKey.slice('group:'.length) }
+          : { scope: 'asset', assetId: selectedScopeKey };
 
     onSave(result, targetScope);
   };
@@ -299,6 +360,7 @@ export function PropertyEditorModal({
                 id="prop-scope-select"
                 lang={lang}
                 value={selectedScopeKey}
+                groupOptions={groupOptions}
                 assetOptions={assetOptions}
                 variant="form"
                 ariaLabel={s.fieldScope}
@@ -337,17 +399,16 @@ export function PropertyEditorModal({
             <span className="text-xs font-semibold text-[#334155] text-right">
               {s.fieldType}
             </span>
-            <div className="grid grid-cols-4 gap-1 p-0.5 bg-[#F1F5F9] rounded-lg border border-[#E2E8F0]">
+            <div className="grid grid-cols-5 gap-1 p-0.5 bg-[#F1F5F9] rounded-lg border border-[#E2E8F0]">
               {VARIABLE_TYPES.map((vt) => (
                 <button
                   key={vt}
                   type="button"
-                  disabled={Boolean(initialVariable?.stageParameterId) && vt !== 'number'}
                   onClick={() => {
                     setType(vt);
                     setError(null);
                   }}
-                  className={`py-1.5 px-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-default ${
+                  className={`py-1.5 px-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                     type === vt
                       ? 'bg-white text-[#14244B] shadow-xs'
                       : 'text-[#64748B] hover:text-[#14244B]'
@@ -424,87 +485,199 @@ export function PropertyEditorModal({
             </div>
           )}
 
-          {/* 3. Initial value */}
-          <div className="grid grid-cols-[106px_1fr] items-center gap-3">
-            <label
-              htmlFor="prop-initial-input"
-              className="text-xs font-semibold text-[#334155] text-right"
-            >
-              {initialVariable?.stageParameterId ? (lang === 'zh' ? '素材默认值' : 'Asset default') : s.fieldInitial}
-            </label>
-
-            {type === 'number' && (
-              <input
-                id="prop-initial-input"
-                type="number"
-                step="any"
-                value={numInitial}
-                onChange={(e) => {
-                  setNumInitial(e.target.value);
-                  setError(null);
-                }}
-                className="w-full px-3 py-2 font-mono tabular-nums text-xs font-semibold text-[#14244B] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg focus:outline-none focus:bg-white focus:border-[#4E9AE3]"
-              />
-            )}
-
-            {type === 'boolean' && (
-              <div className="grid grid-cols-2 gap-1 p-0.5 bg-[#F1F5F9] rounded-lg border border-[#E2E8F0]">
-                <button
-                  type="button"
-                  onClick={() => setBoolInitial(true)}
-                  className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-                    boolInitial
-                      ? 'bg-white text-[#047857] shadow-xs'
-                      : 'text-[#64748B] hover:text-[#14244B]'
-                  }`}
+          {/* 3. Initial value (or Timer-specific fields) */}
+          {type === 'timer' ? (
+            <>
+              {/* Timer: Starting value */}
+              <div className="grid grid-cols-[106px_1fr] items-center gap-3">
+                <label
+                  htmlFor="prop-timer-start"
+                  className="text-xs font-semibold text-[#334155] text-right"
                 >
-                  <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>{s.boolTrue}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setBoolInitial(false)}
-                  className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-                    !boolInitial
-                      ? 'bg-white text-[#475569] shadow-xs'
-                      : 'text-[#64748B] hover:text-[#14244B]'
-                  }`}
-                >
-                  <X className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>{s.boolFalse}</span>
-                </button>
+                  {s.timerStartLabel}
+                </label>
+                <input
+                  id="prop-timer-start"
+                  type="number"
+                  step="any"
+                  value={timerStart}
+                  onChange={(e) => {
+                    setTimerStart(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full px-3 py-2 font-mono tabular-nums text-xs font-semibold text-[#14244B] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg focus:outline-none focus:bg-white focus:border-[#4E9AE3]"
+                />
               </div>
-            )}
 
-            {type === 'text' && (
-              <input
-                id="prop-initial-input"
-                type="text"
-                value={textInitial}
-                onChange={(e) => setTextInitial(e.target.value)}
-                className="w-full px-3 py-2 text-xs font-medium text-[#14244B] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg focus:outline-none focus:bg-white focus:border-[#4E9AE3]"
-              />
-            )}
+              {/* Timer: Unit (seconds / minutes / hours) */}
+              <div className="grid grid-cols-[106px_1fr] items-center gap-3">
+                <label
+                  htmlFor="prop-timer-unit"
+                  className="text-xs font-semibold text-[#334155] text-right"
+                >
+                  {s.timerUnitLabel}
+                </label>
+                <select
+                  id="prop-timer-unit"
+                  value={timerUnit}
+                  onChange={(e) => setTimerUnit(e.target.value as TimerUnit)}
+                  className="w-full px-3 py-2 text-xs font-medium text-[#14244B] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg focus:outline-none focus:bg-white focus:border-[#4E9AE3] cursor-pointer"
+                >
+                  <option value="seconds">{s.timerUnitSeconds}</option>
+                  <option value="minutes">{s.timerUnitMinutes}</option>
+                  <option value="hours">{s.timerUnitHours}</option>
+                </select>
+              </div>
 
-            {type === 'choice' && (
-              <select
-                id="prop-initial-input"
-                value={choiceInitial}
-                onChange={(e) => setChoiceInitial(e.target.value)}
-                disabled={choices.length === 0}
-                className="w-full px-3 py-2 text-xs font-medium text-[#14244B] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg focus:outline-none focus:bg-white focus:border-[#4E9AE3]"
+              {/* Timer: How should time change (count down / count up) */}
+              <div className="grid grid-cols-[106px_1fr] items-center gap-3">
+                <label
+                  htmlFor="prop-timer-dir"
+                  className="text-xs font-semibold text-[#334155] text-right leading-snug"
+                >
+                  {s.timerChangeLabel}
+                </label>
+                <select
+                  id="prop-timer-dir"
+                  value={timerDirection}
+                  onChange={(e) => {
+                    const nextDir = e.target.value as TimerDirection;
+                    setTimerDirection(nextDir);
+                    if (nextDir === 'down') {
+                      setHasTimerEnding(true);
+                      if (!timerEndingStr.trim()) {
+                        setTimerEndingStr('0');
+                      }
+                    } else {
+                      setHasTimerEnding(false);
+                    }
+                  }}
+                  className="w-full px-3 py-2 text-xs font-medium text-[#14244B] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg focus:outline-none focus:bg-white focus:border-[#4E9AE3] cursor-pointer"
+                >
+                  <option value="down">{s.timerCountDown}</option>
+                  <option value="up">{s.timerCountUp}</option>
+                </select>
+              </div>
+
+              {/* Timer: Ending value (optional; defaults to checked & 0 for count down, unchecked for count up) */}
+              <div className="grid grid-cols-[106px_1fr] items-center gap-3 min-h-[34px]">
+                <span aria-hidden="true" />
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-[#334155] cursor-pointer select-none whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={hasTimerEnding}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setHasTimerEnding(checked);
+                        if (checked && !timerEndingStr.trim()) {
+                          setTimerEndingStr(timerDirection === 'down' ? '0' : '60');
+                        }
+                        setError(null);
+                      }}
+                      className="w-3.5 h-3.5 rounded accent-[#14244B] cursor-pointer"
+                    />
+                    <span>{s.timerEndingLabel}</span>
+                  </label>
+                  {hasTimerEnding && (
+                    <input
+                      type="number"
+                      step="any"
+                      value={timerEndingStr}
+                      onChange={(e) => {
+                        setTimerEndingStr(e.target.value);
+                        setError(null);
+                      }}
+                      placeholder={s.timerEndingPlaceholder}
+                      aria-label={s.timerEndingLabel}
+                      className="w-24 px-2.5 py-1 font-mono tabular-nums text-xs font-semibold text-[#14244B] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg focus:outline-none focus:bg-white focus:border-[#4E9AE3]"
+                    />
+                  )}
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="grid grid-cols-[106px_1fr] items-center gap-3">
+              <label
+                htmlFor="prop-initial-input"
+                className="text-xs font-semibold text-[#334155] text-right"
               >
-                {choices.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
+                {s.fieldInitial}
+              </label>
+
+              {type === 'number' && (
+                <input
+                  id="prop-initial-input"
+                  type="number"
+                  step="any"
+                  value={numInitial}
+                  onChange={(e) => {
+                    setNumInitial(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full px-3 py-2 font-mono tabular-nums text-xs font-semibold text-[#14244B] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg focus:outline-none focus:bg-white focus:border-[#4E9AE3]"
+                />
+              )}
+
+              {type === 'boolean' && (
+                <div className="grid grid-cols-2 gap-1 p-0.5 bg-[#F1F5F9] rounded-lg border border-[#E2E8F0]">
+                  <button
+                    type="button"
+                    onClick={() => setBoolInitial(true)}
+                    className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                      boolInitial
+                        ? 'bg-white text-[#047857] shadow-xs'
+                        : 'text-[#64748B] hover:text-[#14244B]'
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{s.boolTrue}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBoolInitial(false)}
+                    className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                      !boolInitial
+                        ? 'bg-white text-[#475569] shadow-xs'
+                        : 'text-[#64748B] hover:text-[#14244B]'
+                    }`}
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{s.boolFalse}</span>
+                  </button>
+                </div>
+              )}
+
+              {type === 'text' && (
+                <input
+                  id="prop-initial-input"
+                  type="text"
+                  value={textInitial}
+                  onChange={(e) => setTextInitial(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-medium text-[#14244B] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg focus:outline-none focus:bg-white focus:border-[#4E9AE3]"
+                />
+              )}
+
+              {type === 'choice' && (
+                <select
+                  id="prop-initial-input"
+                  value={choiceInitial}
+                  onChange={(e) => setChoiceInitial(e.target.value)}
+                  disabled={choices.length === 0}
+                  className="w-full px-3 py-2 text-xs font-medium text-[#14244B] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg focus:outline-none focus:bg-white focus:border-[#4E9AE3]"
+                >
+                  {choices.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
 
           {/* Number-only Optional Min & Max Checkboxes (revealed ONLY when ticked!) */}
-          {type === 'number' && !initialVariable?.stageParameterId && (
+          {type === 'number' && (
             <div className="grid grid-cols-[106px_1fr] items-start gap-3">
               <span aria-hidden="true" />
               <div className="space-y-2 pt-0.5">

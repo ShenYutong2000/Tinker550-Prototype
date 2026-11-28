@@ -3,23 +3,32 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowRight,
   Code2,
+  FolderOpen,
   HelpCircle,
   Layers,
   Play,
   Sparkles,
 } from 'lucide-react';
 import { COPY, type Language } from '../../shared/i18n';
+import { loadSavedProjects, refreshSavedProjects } from '../studio/projectStorage';
 
 interface HeroBoardCanvasProps {
   lang: Language;
   onStart: () => void;
+  onOpenSaved?: () => void;
 }
 
 const BEAT_DURATION_MS = 2500;
 
-export function HeroBoardCanvas({ lang, onStart }: HeroBoardCanvasProps) {
+export function HeroBoardCanvas({ lang, onStart, onOpenSaved }: HeroBoardCanvasProps) {
   const t = COPY[lang];
   const [catError, setCatError] = useState(false);
+  const [hasSavedProjects, setHasSavedProjects] = useState(() => loadSavedProjects().length > 0);
+  useEffect(() => {
+    let active = true;
+    void refreshSavedProjects().then(projects => { if (active) setHasSavedProjects(projects.length > 0); }).catch(() => {});
+    return () => { active = false; };
+  }, []);
 
   const [beatIndex, setBeatIndex] = useState(0);
 
@@ -291,8 +300,8 @@ export function HeroBoardCanvas({ lang, onStart }: HeroBoardCanvasProps) {
           </div>
         </div>
 
-        {/* Single Dominant Focal Action Button Centered Below */}
-        <div className="mt-10 flex justify-center">
+        {/* Dominant Focal Action Button + Optional Secondary Saved Entry */}
+        <div className="mt-10 flex flex-wrap items-center justify-center gap-3.5">
           <button
             type="button"
             onClick={onStart}
@@ -304,6 +313,17 @@ export function HeroBoardCanvas({ lang, onStart }: HeroBoardCanvasProps) {
               aria-hidden="true"
             />
           </button>
+
+          {hasSavedProjects && onOpenSaved && (
+            <button
+              type="button"
+              onClick={onOpenSaved}
+              className="inline-flex items-center justify-center gap-2.5 px-6 py-4 rounded-2xl bg-white hover:bg-[#F8FAFC] border border-[#CBD5E1] hover:border-[#14244B]/45 text-[#14244B] font-display font-semibold text-lg shadow-[0_8px_22px_rgba(20,36,75,0.06)] transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B] focus-visible:ring-offset-4"
+            >
+              <FolderOpen className="w-5 h-5 text-[#4E9AE3]" aria-hidden="true" />
+              <span>{t.openSavedCta}</span>
+            </button>
+          )}
         </div>
       </section>
     </div>

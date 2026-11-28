@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type SetStateAction, type PointerEvent } from 'react';
 import { Image as ImageIcon, Lock, Maximize, Minimize, PanelRightClose, PanelRightOpen, Play, Plus, Redo2, RotateCcw, Settings2, Square, Undo2 } from 'lucide-react';
 import { COPY, type Language } from '../../../shared/i18n';
-import type { AssetItem } from '../asset-library/assetLibraryModel';
-import { bakeStaticEffectsToCanvas, drawSpriteWithEffects, getOutcomeVisualEffects, getStaticEffectsFingerprint, isHiddenByEffect } from '../asset-library/effects/visualEffectsModel';
-import { getAncestorGroupIds, getDescendantNodeIds, getNodeAssetIds, isDescendantOf } from '../design-board/studioModel';
+import { INTERFACE_FONT_MAP, resolveIndicatorBounds, type AssetItem } from '../asset-library/assetLibraryModel';
+import { bakeStaticEffectsToCanvas, buildCssFilterString, drawSpriteWithEffects, evaluateDynamicEffects, getOutcomeVisualEffects, getStaticEffectsFingerprint, getStaticOpacity, isHiddenByEffect } from '../asset-library/effects/visualEffectsModel';
+import { getAncestorGroupIds, getDescendantNodeIds, getNodeAssetIds, isDescendantOf, resolveOutcomeAddingKind, resolveOutcomeCategory } from '../design-board/studioModel';
 import type { BoardComboFrame, BoardEdge, BoardNode, SpotlightStage } from '../design-board/studioModel';
 import { extractSimulatedEventsFromEdges, formatEventClauseSummary, formatPropertyClauseSummary } from '../design-board/arrowConditionModel';
-import { coerceVariableValue, type ScopedStateVariable, type StateVariableValue } from '../properties/stateModel';
-import { detectUsedStats, extractCustomFlagConditions, getPlayableNodes, resolvePlaybackSettings, resolveSubtitlePosition } from './boardPlayEngine';
-import { drawChallengeEntity, drawStageBackdrop } from './cardPreviewDrawing';
+import { IndicatorPreview } from '../asset-library/IndicatorPreview';
+import { applyOutcomePropertyRule, coerceVariableValue, formatVariableValue, type ScopedStateVariable, type StateVariableValue } from '../properties/stateModel';
+import { collectNumericBoardParameters, detectUsedStats, extractCustomFlagConditions, getPlayableNodes, resolveOutcomeConfig, resolvePlaybackSettings, resolveSubtitlePosition } from './boardPlayEngine';
+import { applyAssetOutcome, mergeStageEffects, runtimeCard, stageAssetState, stageOutcomeAppearance, stageOutcomeAssets, stageOutcomePlacement, stagePreviewOutcome, type StageAssetChange } from './stageOutcomeRuntime';
+import { drawChallengeEntity, drawStageBackdrop, drawStageFireball } from './cardPreviewDrawing';
 import { cardPreviewBehavior, cardPreviewTimeLimit, challengeMotion, challengeSpeed } from './cardPreviewMotion';
-import { activateStageEvent, advanceOverlay, beginSceneRules, calculateStageReward, clickStageObject, focusStageChapter, isActive, removeStageTrialOffset, restoreSceneCheckpoint, revertStageObjectTrial, sceneCamera, setStageEntityHidden, stageEditPose, startScene, stepScene, syncRunScenes, syncStageRules, type StageEntity, type StageRun } from './sceneRuntime';
+import { activateStageEvent, advanceOverlay, beginSceneRules, calculateStageReward, chooseStageNarrative, clickStageObject, confirmStageGroupRestart, getStageNarrativeOptions, pointStageObject, focusStageChapter, isActive, removeStageTrialOffset, restoreSceneCheckpoint, revertStageObjectTrial, sceneCamera, setStageEntityHidden, stageEditPose, startScene, stepScene, syncRunScenes, syncStageRules, type StageEntity, type StageRun } from './sceneRuntime';
 import { anchoredPosition, colliderBox, COLLIDER_SIDES, copyPlacements, createLibraryPlacement, createScene, exposedParameters, makeId, patchScenePlacement, placementBox, projectBoardScenes, RESIZE_CORNERS, resizeCollider, resizePlacement, resolveStageParameter, rotatePlacement, rotateStagePoint, stageParameterSourceLabel, VIEW_HEIGHT, VIEW_WIDTH, type ColliderSide, type Placement, type Point, type ResizeCorner, type Scene, type StageBoardSelection, type StageBoardTarget, type StageKind } from './stageProject';
 import type { StageSceneUpdate } from './stageHistory';
 import { BackgroundItemInspector, StageBackgroundSettings, type BackgroundChange, type BackgroundTool } from './StageBackgroundSettings';
@@ -41,6 +43,8 @@ export interface StageEditorProps {
   onUpdatePlayValue: (variableId: string, value: StateVariableValue) => void;
   playValueEdit?: { variableId?: string; value?: StateVariableValue };
   spotlightStage: SpotlightStage;
+  guidanceSpotlight?: boolean;
+  disconnectedGuideActionId?: string;
   assets: AssetItem[];
   variables: ScopedStateVariable[];
   selectedNodeId: string | null;
@@ -56,6 +60,10 @@ export interface StageEditorProps {
   onSaveAsset: (sceneId: string, placement: Placement) => void;
   onActive: (nodes: string[], edge: string | null, edges?: string[]) => void;
   onPlay: () => void;
+  stopPlayNonce?: number;
+  onPlayModeChange?: (mode: "preview" | "playing" | "paused") => void;
+  onLiveActionExecuted?: (id: string) => void;
+  onOutcomeExecuted?: (id: string) => void;
 }
 
 type Mode = 'edit' | 'play' | 'paused';
@@ -156,10 +164,21 @@ export function StageEditor(props: StageEditorProps) {
   const images = useRef(new Map<string, HTMLImageElement>());
   const bakedSprites = useRef(new WeakMap<HTMLImageElement, Map<string, ReturnType<typeof bakeStaticEffectsToCanvas>>>());
   const audio = useRef<HTMLAudioElement | null>(null);
-  const graph = { scenes, nodes: props.nodes, edges: props.edges, comboFrames: props.comboFrames, assets: props.assets };
+  const graph = { scenes, nodes: props.nodes, edges: props.edges, comboFrames: props.comboFrames, assets: props.assets, disconnectedGuideActionId: props.disconnectedGuideActionId };
   const scene = scenes.find(item => item.id === sceneId) ?? scenes[0];
   const pan = Math.max(0, Math.min(requestedPan, maxPan(scene, zoom)));
   const playScene = scenes.find(item => item.id === run.current?.sceneId) ?? scene;
+  const previewOutcome = useMemo(() => mode === 'edit' ? stagePreviewOutcome(props.nodes, props.selectedNodeId) : undefined,
+    [mode, props.nodes, props.selectedNodeId]);
+  const previewBehavior = useMemo(() => {
+    if (!previewOutcome) return undefined;
+    const kind = resolveOutcomeCategory(previewOutcome);
+    if (!(kind === 'changing' && previewOutcome.promptInput?.outcomeChangingKind === 'behavior') &&
+      !(kind === 'adding' && resolveOutcomeAddingKind(previewOutcome) === 'behavior')) return undefined;
+    const preview = startScene(scene, []);
+    applyAssetOutcome(preview, previewOutcome, { nodes: props.nodes, edges: [], scenes: [scene], assets: props.assets });
+    return preview;
+  }, [previewOutcome, scene, props.nodes, props.assets]);
   const playableNodes = useMemo(() => getPlayableNodes(props.nodes), [props.nodes]);
   const emptyPreview = !playableNodes.length && playScene.placements.every(isHelper)
     && (!playScene.background || playScene.background.mode === 'inherit');
@@ -172,14 +191,15 @@ export function StageEditor(props: StageEditorProps) {
   const trialEditing = mode === 'paused' && trialEditsEnabled;
   const editingRunScene = mode === 'paused' && run.current?.sceneId === scene.id;
   const trialSelection = editingRunScene ? inspectedObjects.find(item => item.id === selectedId) : undefined;
+  const runtimeSelection = !selected && trialSelection?.runtimeSource ? trialSelection : undefined;
   const matchingAssets = assetMenu ? props.assets.filter(asset => asset.name.toLowerCase().includes(assetSearch.trim().toLowerCase())) : [];
   const visibleMapWidth = Math.min(scene.width, VIEW_WIDTH / zoom);
   const wholeMapVisible = scene.width - visibleMapWidth < .01;
   const { assetPick, onAssetPickChange } = props;
   const backgroundSelection = editPanel === 'background' && !backgroundTool
     ? backgroundPreview?.element.id === selectedBackground?.id ? backgroundPreview?.element : selectedBackground : undefined;
-  const controls = useRef({ graph, scene, props, mode, pan, zoom, selectedId, trialEditing, bounds, grid, zh, backgroundPreview, backgroundSelection, emptyPreview });
-  controls.current = { graph, scene, props, mode, pan, zoom, selectedId, trialEditing, bounds, grid, zh, backgroundPreview, backgroundSelection, emptyPreview };
+  const controls = useRef({ graph, scene, props, mode, pan, zoom, selectedId, trialEditing, bounds, grid, zh, backgroundPreview, backgroundSelection, emptyPreview, previewOutcome, previewBehavior });
+  controls.current = { graph, scene, props, mode, pan, zoom, selectedId, trialEditing, bounds, grid, zh, backgroundPreview, backgroundSelection, emptyPreview, previewOutcome, previewBehavior };
   useLayoutEffect(() => {
     if (run.current) syncStageRules(run.current, controls.current.graph);
   }, [props.nodes, props.edges]);
@@ -471,6 +491,12 @@ export function StageEditor(props: StageEditorProps) {
     props.onActive([], null);
     props.onPlayVariables({});
   };
+  const stopNonce = useRef(props.stopPlayNonce);
+  useEffect(() => {
+    if (stopNonce.current !== props.stopPlayNonce && run.current) stop();
+    stopNonce.current = props.stopPlayNonce;
+  }, [props.stopPlayNonce]);
+  useEffect(() => props.onPlayModeChange?.(mode === "edit" ? "preview" : mode === "play" ? "playing" : "paused"), [mode, props.onPlayModeChange]);
   const restart = () => start(scenes.find(item => item.id === playEntryId.current) ?? scene);
   const resume = () => {
     keys.current.clear();
@@ -501,9 +527,23 @@ export function StageEditor(props: StageEditorProps) {
   useEffect(() => {
     if (mode !== 'play') return;
     const name = (event: KeyboardEvent) => event.code === 'Space' ? 'space' : event.key.toLowerCase();
+    const narrativeKey = (key: string, gesture: 'press' | 'release') => {
+      const active = run.current;
+      if (!active?.overlayId) return false;
+      const graph = controls.current.graph;
+      for (const option of getStageNarrativeOptions(active, graph)) {
+        if (option.linked?.config.control.device === 'keyboard' && chooseStageNarrative(active, graph, option.choice.id, key, gesture)) {
+          redraw(value => value + 1);
+          return true;
+        }
+      }
+      return false;
+    };
     const down = (event: KeyboardEvent) => {
-      if (document.activeElement !== playViewport.current) return;
+      const target = document.activeElement;
+      if (target !== playViewport.current && !target?.closest('[data-choices]')) return;
       const key = name(event);
+      if (!event.repeat && narrativeKey(key, 'press')) { event.preventDefault(); return; }
       if (['arrowleft', 'arrowright', 'arrowup', 'arrowdown', 'space'].includes(key)) event.preventDefault();
       if (!keys.current.has(key)) pressed.current.add(key);
       else if (event.repeat) pressed.current.add('repeat:' + key);
@@ -512,6 +552,7 @@ export function StageEditor(props: StageEditorProps) {
     };
     const up = (event: KeyboardEvent) => {
       const key = name(event);
+      if (narrativeKey(key, 'release')) event.preventDefault();
       if (keys.current.delete(key)) released.current.add(key);
     };
     const clear = () => { keys.current.clear(); pressed.current.clear(); released.current.clear(); };
@@ -536,6 +577,8 @@ export function StageEditor(props: StageEditorProps) {
     let published = 0;
     let lastEdge: string | undefined;
     let lastSound: string | undefined;
+    let reportedRun: StageRun | undefined;
+    let reportedSignals = 0;
     const previewStart = performance.now();
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
     const draw = (time: number) => {
@@ -561,6 +604,15 @@ export function StageEditor(props: StageEditorProps) {
           if (active.checkpointId && active.checkpointVisits !== oldCheckpoint) checkpoint.current = structuredClone(active);
           accumulator -= 1 / 120;
         }
+        if (reportedRun !== active) {
+          reportedRun = active;
+          reportedSignals = 0;
+        }
+        for (const signal of active.signals.slice(reportedSignals)) {
+          if (signal.type === "action") live.props.onLiveActionExecuted?.(signal.id);
+          else live.props.onOutcomeExecuted?.(signal.id);
+        }
+        reportedSignals = active.signals.length;
         if (time - published >= 80 || lastEdge !== active.edgeId) {
           published = time;
           lastEdge = active.edgeId;
@@ -725,7 +777,7 @@ export function StageEditor(props: StageEditorProps) {
   }
   function revealInEditor(item: StageEntity, scrollToEditor = true) {
     const placement = playScene.placements.find(placement => placement.id === item.id);
-    if (!placement) return;
+    if (!placement && !item.runtimeSource) return;
     const changingScene = playScene.id !== scene.id;
     if (changingScene) changeScene(playScene.id);
     closeBackground();
@@ -735,7 +787,7 @@ export function StageEditor(props: StageEditorProps) {
     if (!screenObject(item.kind)) {
       const scale = scrollToEditor || changingScene ? 1 : zoom;
       if (scrollToEditor) setZoom(1);
-      const pose = stageEditPose(placement, item, trial.current.get(item.id), trialEditing);
+      const pose = placement ? stageEditPose(placement, item, trial.current.get(item.id), trialEditing) : item;
       if (scrollToEditor || changingScene || pose.x < pan || pose.x > pan + VIEW_WIDTH / scale) {
         setPan(Math.max(0, Math.min(maxPan(playScene, scale), pose.x - VIEW_WIDTH / (2 * scale))));
       }
@@ -814,7 +866,15 @@ export function StageEditor(props: StageEditorProps) {
       return;
     }
     const screen = { x: (p.x - pan) * zoom, y: p.y * zoom };
-    const pose = pickObject(objects.map(item => editPose(item)), p, screen, mode === 'paused');
+    const placed = objects.map(item => editPose(item));
+    const appeared = editingRunScene ? inspectedObjects.filter(item => item.runtimeSource && isActive(item, run.current!)) : [];
+    const pose = pickObject([...placed, ...appeared], p, screen, mode === 'paused');
+    if (pose?.runtimeSource) {
+      setInspectedId(pose.id);
+      setSelectedId(pose.id);
+      setInspectedEdgeId(undefined);
+      return;
+    }
     const hit = pose && objects.find(item => item.id === pose.id);
     setSelectedId(hit?.id);
     if (hit && pose) {
@@ -837,6 +897,7 @@ export function StageEditor(props: StageEditorProps) {
     } else if (mode === 'play') {
       if (active.overlayId) advanceOverlay(active, graph);
       else {
+        pointStageObject(active, p);
         const key = event.button === 2 ? 'right button' : 'left button';
         pressed.current.add(key);
         keys.current.add(key);
@@ -853,15 +914,65 @@ export function StageEditor(props: StageEditorProps) {
   }
   function renderHud(stageScene: Scene, active?: StageRun, editing = false) {
     const variables = active?.variables ?? props.variables;
-    const placements = (editing ? stageScene.placements : active?.entities ?? stageScene.placements)
+    const outcome = !editing && !active ? previewOutcome : undefined;
+    const extras = outcome ? stageOutcomeAssets(outcome, props.assets).filter(asset => asset.categoryId === 'interface')
+      .map((asset, index) => stageOutcomePlacement(asset, outcome, stageScene, 55, index)) : [];
+    const placements: StageEntity[] = (editing ? [...stageScene.placements, ...active?.entities.filter(item => item.runtimeSource) ?? []] : active?.entities ?? [...stageScene.placements, ...extras])
       .filter(item => item.kind === 'hud');
     return props.assets.flatMap(asset => {
+      if (asset.categoryId !== 'interface') return [];
+      const items = placements.filter(item => item.assetId === asset.id && !item.isHidden);
+      const override = active?.assetChanges[asset.id];
+      const state = stageAssetState(asset, override);
+      const effects = getOutcomeVisualEffects(state?.visualEffects, active?.visualOutcomes[asset.id], active?.time ?? 0);
+      if (isHiddenByEffect(effects)) return [];
+      if (asset.interfaceMode || asset.contentSlot) {
+        return items.map(item => {
+          const box = placementBox(item);
+          const animation = evaluateDynamicEffects(effects, Math.max(0, (active?.time ?? 0) - (override?.startedAt ?? 0)), override?.startedAt === undefined);
+          const position = {
+            left: box.x / VIEW_WIDTH * 100 + '%', top: box.y / VIEW_HEIGHT * 100 + '%',
+            width: box.width / VIEW_WIDTH * 100 + '%', height: box.height / VIEW_HEIGHT * 100 + '%',
+            transform: `translate(${animation.offsetX}px, ${animation.offsetY}px) rotate(${item.rotation}deg) scale(${animation.scale})`,
+            filter: buildCssFilterString(effects) || undefined, opacity: animation.opacityMul * getStaticOpacity(effects),
+            zIndex: Math.max(0, item.layer),
+          };
+          const indicator = asset.indicator;
+          const matching = indicator?.boundVariableId ? variables.filter(entry => entry.variable.id === indicator.boundVariableId) : [];
+          const bound = matching.find(entry => entry.groupId === active?.groupId) ?? matching[0];
+          const value = bound ? (active ? bound.playValue : bound.variable.initialValue) : 0;
+          const bounds = indicator && resolveIndicatorBounds(indicator, bound?.variable);
+          const slot = asset.contentSlot;
+          const textAsset = slot?.textAssetId && props.assets.find(candidate => candidate.id === slot.textAssetId);
+          const typography = asset.typography ?? (textAsset || undefined)?.typography;
+          const text = item.runtimeText ?? typography?.text ?? '';
+          const textStyle = typography && {
+            color: typography.textColor, fontFamily: INTERFACE_FONT_MAP[typography.fontId]?.cssFamily,
+            fontWeight: typography.fontWeight, fontStyle: typography.italic ? 'italic' : 'normal',
+            textDecoration: typography.underline ? 'underline' : undefined,
+            fontSize: `clamp(9px, ${typography.fontSize / 6}px + .6vw, ${typography.fontSize}px)`,
+          };
+          const showText = typography?.revealMode === 'typewriter' && item.runtimeSource && active
+            ? text.slice(0, Math.max(0, Math.floor((active.time - (active.activationTimes[item.id] ?? active.time)) * (typography.typewriterSpeed ?? 20)))) : text;
+          return <div key={item.id} className="pointer-events-none absolute" style={position} aria-label={asset.name}>
+            {indicator && bounds ? <IndicatorPreview config={indicator} currentValue={Number(value) || 0}
+              minValue={bounds.minValue} maxValue={bounds.maxValue} unitCountOverride={bounds.alignedUnitCount}
+              displayText={bound ? formatVariableValue(bound.variable, bound.variable.type === "timer" ? Math.round(Number(value) * 100) / 100 : value, props.lang) : undefined} onDarkOverlay />
+            : <>
+              {state?.mediaUrl && state.mediaKind !== 'video' && <img className="h-full w-full object-contain" alt="" src={state.mediaUrl} />}
+              {state?.mediaUrl && state.mediaKind === 'video' && <video className="h-full w-full object-contain" src={state.mediaUrl} muted />}
+              {showText && <div className="absolute flex overflow-hidden whitespace-pre-wrap" style={slot?.enabled ? {
+                ...textStyle, left: `${slot.x}%`, top: `${slot.y}%`, width: `${slot.width}%`, height: `${slot.height}%`,
+                textAlign: slot.textAlign, alignItems: slot.verticalAlign === 'middle' ? 'center' : slot.verticalAlign === 'bottom' ? 'end' : 'start',
+                justifyContent: slot.textAlign === 'center' ? 'center' : slot.textAlign === 'right' ? 'end' : 'start',
+              } : { ...textStyle, inset: 0 }}>{showText}</div>}
+            </>}
+          </div>;
+        });
+      }
       const binding = asset.categoryId === 'interface' ? asset.displayBinding : undefined;
       const entry = binding && variables.find(item => item.variable.id === binding.variableId);
       if (!binding || !entry) return [];
-      const state = asset.states.find(slot => slot.id === asset.activeStateId) ?? asset.states[0];
-      const effects = getOutcomeVisualEffects(state?.visualEffects, active?.visualOutcomes[asset.id], active?.time ?? 0);
-      if (isHiddenByEffect(effects)) return [];
       const value = active ? entry.playValue : entry.variable.initialValue;
       const percent = Math.max(0, Math.min(100, Number(value) / Math.max(1, binding.max) * 100));
       const instances = placements.filter(item => item.assetId === asset.id);
@@ -1055,8 +1166,24 @@ export function StageEditor(props: StageEditorProps) {
   ), [playableNodes, props.nodes, props.edges, props.lang]);
   const customFlags = useMemo(() => extractCustomFlagConditions(props.nodes, props.edges, props.variables), [props.nodes, props.edges, props.variables]);
   const stats = useMemo(() => detectUsedStats(
-    props.nodes.filter(node => !node.promptInput?.outcomeMode || node.fields.stageScoreFormula), props.edges,
+    props.nodes.filter(node => (!node.promptInput?.outcomeMode && !node.promptInput?.outcomeCategory) || node.fields.stageScoreFormula), props.edges,
   ), [props.nodes, props.edges]);
+  const previewChanges = useMemo(() => {
+    if (mode !== 'edit') return undefined;
+    const rules = previewOutcome?.fields.relatedProperties;
+    if (!rules?.length) return undefined;
+    const variables = props.variables.map(entry => ({ ...entry }));
+    const numeric = collectNumericBoardParameters(props.nodes);
+    const changes: Record<string, StateVariableValue> = {};
+    for (const rule of rules) {
+      const entry = variables.find(item => item.variable.id === rule.variableId && !item.variable.stageParameterId);
+      if (!entry) continue;
+      const result = applyOutcomePropertyRule(rule, entry, variables, numeric);
+      entry.playValue = result;
+      changes[entry.variable.id] = result;
+    }
+    return changes;
+  }, [mode, previewOutcome, props.nodes, props.variables]);
   const activeRun = run.current;
   const stageNodeMap = useMemo(() => new Map(playableNodes.map(node => [node.id, node])), [playableNodes]);
   const availableMechanisms = new Set(activeRun?.entities.filter(item => item.kind === 'challenge' && !item.collected && !item.open &&
@@ -1106,7 +1233,14 @@ export function StageEditor(props: StageEditorProps) {
     const portrait = dialogue && [...getNodeAssetIds(dialogue), stageScene.placements.find(item => item.id === stageScene.entrySpawnId)?.assetId]
       .map(id => props.assets.find(asset => asset.id === id && asset.categoryId === 'characters')).find(Boolean);
     return <StageCutscene lang={props.lang} narration={narration} dialogue={dialogue} portrait={portrait}
-      subtitle={subtitle} run={active} hint={Boolean(active && interactive && mode === 'play')} />;
+      subtitle={subtitle} run={active} hint={Boolean(active && interactive && mode === 'play')}
+      choiceOptions={active ? getStageNarrativeOptions(active, graph) : undefined}
+      onChoice={active && interactive && mode === 'play' ? (id, input, gesture) => {
+        if (chooseStageNarrative(active, graph, id, input, gesture)) {
+          redraw(value => value + 1);
+          playViewport.current?.focus({ preventScroll: true });
+        }
+      } : undefined} />;
   }
   function locatePlacement(placement: Placement, target: StageBoardTarget, inRun: boolean) {
     void locate({
@@ -1126,6 +1260,18 @@ export function StageEditor(props: StageEditorProps) {
     </option>)}</select>;
   }
   function renderEditInspector() {
+    if (runtimeSelection) {
+      const rule = props.nodes.find(node => node.id === (runtimeSelection.nodeId ?? runtimeSelection.runtimeRuleId));
+      return <aside className="stage-inspector" aria-label={l('Edit selection', '编辑对象')}>
+        <div className="stage-inspector-heading"><h3>{runtimeSelection.name}</h3></div>
+        <p>{l('Created in this run.', '本局生成。')}</p>
+        <div className="stage-row">
+          <small>X {Math.round(runtimeSelection.x)} · Y {Math.round(runtimeSelection.y)}</small>
+          <small>{l('Size', '尺寸')} {Math.round(runtimeSelection.width)} × {Math.round(runtimeSelection.height)}</small>
+        </div>
+        {rule && <button type="button" onClick={() => locatePlacement(runtimeSelection, { nodeId: rule.id }, true)}>{l('Locate rule on board', '在设计板定位')}</button>}
+      </aside>;
+    }
     const item = trialEditing ? trialSelection : selected;
     const selectedNode = props.nodes.find(node => node.id === item?.nodeId);
     const selectedAsset = props.assets.find(asset => asset.id === item?.assetId);
@@ -1268,7 +1414,7 @@ export function StageEditor(props: StageEditorProps) {
   function renderPlayInspection() {
     if (!inspectedObjects.length) return null;
     const item = inspectedObjects.find(object => object.id === inspectedId);
-    const node = props.nodes.find(card => card.id === item?.nodeId);
+    const node = props.nodes.find(card => card.id === (item?.nodeId ?? item?.runtimeRuleId));
     const verdicts = item && run.current ? Object.values(run.current.verdicts).filter(entry => entry.objectId === item.id) : [];
     const byEdge = new Map(verdicts.map(entry => [entry.edgeId, entry]));
     const conditions = item ? props.edges.filter(edge => byEdge.has(edge.id) ||
@@ -1284,13 +1430,14 @@ export function StageEditor(props: StageEditorProps) {
         {renderObjectPicker(inspectedObjects, item?.id, object => {
           setInspectedId(object?.id);
           setInspectedEdgeId(undefined);
+          if (object) revealInEditor(object, false);
         })}
       </div>
       {item && <>
         <div className="stage-row">
           <small>{item.collected ? l('Collected', '已收集') : item.open ? l('Open', '已打开')
             : run.current && isActive(item, run.current) ? l('Active', '已激活') : l('Inactive', '未激活')}</small>
-          {playScene.placements.some(placement => placement.id === item.id) &&
+          {(item.runtimeSource || playScene.placements.some(placement => placement.id === item.id)) &&
             <button type="button" onClick={() => revealInEditor(item)}>{l('Locate in Edit stage', '在编辑舞台定位')}</button>}
           {node && <button type="button" onClick={() => locatePlacement(item, { nodeId: node.id }, true)}>{l('Locate rule on board', '在设计板定位')}</button>}
           {conditions.length > 1 && recentEdge && <select aria-label={l('Related condition', '相关条件')} value={recentEdge.id}
@@ -1327,7 +1474,7 @@ export function StageEditor(props: StageEditorProps) {
   }
 
   return (
-    <aside ref={panel} className={'stage-editor' + (full ? ' stage-full' : '') + (props.spotlightStage === 'focus-play' ? ' stage-spotlight' : '')}
+    <aside ref={panel} className={'stage-editor' + (full ? ' stage-full' : '') + (props.guidanceSpotlight ? ' stage-guidance-spotlight' : props.spotlightStage === 'focus-play' ? ' stage-spotlight' : '')}
       style={{ width: full ? undefined : props.isOpen ? props.width : 44 }}
       aria-label={l('Canvas stage', 'Canvas 舞台')}
       onKeyDown={event => {
@@ -1355,7 +1502,8 @@ export function StageEditor(props: StageEditorProps) {
         </header>
         <div className="stage-body">
           <section className="stage-main stage-play" aria-label={l('Play stage', '试玩舞台')}>
-            <StagePlayProperties lang={props.lang} scopedVariables={props.variables.filter(entry => !entry.variable.stageParameterId)} onUpdatePlayValue={props.onUpdatePlayValue} />
+            <StagePlayProperties lang={props.lang} scopedVariables={props.variables.filter(entry => !entry.variable.stageParameterId)} onUpdatePlayValue={props.onUpdatePlayValue}
+              changes={activeRun?.propertyChanges} preview={previewChanges} />
             {(scenes.length > 1 || showStats) && <div className="stage-toolbar">
               {scenes.length > 1 && <span className="stage-scene-name">{playScene.name}</span>}
               {showStats && <span className="stage-stats">
@@ -1370,12 +1518,14 @@ export function StageEditor(props: StageEditorProps) {
                   if (keys.current.delete(key)) released.current.add(key);
                 }}
                 onPointerMove={event => {
+                  if (mode === 'play' && activeRun) pointStageObject(activeRun, point(event, sceneCamera(playScene, activeRun), 1));
                   if (mode === 'play' && event.buttons) {
                     pressed.current.add('drag:mouse position');
                     if (event.buttons & 1) pressed.current.add('drag:left button');
                     if (event.buttons & 2) pressed.current.add('drag:right button');
                   }
                 }}
+                onPointerLeave={() => { if (run.current) pointStageObject(run.current); }}
                 onDoubleClick={event => {
                   if (mode === 'play') pressed.current.add('double-click:' + (event.button === 2 ? 'right button' : 'left button'));
                 }}
@@ -1394,6 +1544,24 @@ export function StageEditor(props: StageEditorProps) {
                   const name = group?.title || group?.note;
                   return name && (group?.availableWhen ? name + ' (' + group.availableWhen + ')' : name);
                 }).filter(Boolean).join(' · ')}</div>
+              </div>}
+              {activeRun?.restartGroup && <div className="absolute inset-x-2.5 bottom-2.5 z-30 flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#0B132B]/88 backdrop-blur-xs border border-[#C084FC]/45 shadow-lg">
+                <div className="min-w-0 flex items-center gap-1.5 text-[11.5px] font-extrabold text-[#F3E8FF]">
+                  <RotateCcw size={14} aria-hidden="true" />{l('Try Again', '再试一次')}
+                  <span className="truncate font-medium text-white/75">{props.nodes.find(node => node.id === activeRun.restartGroup?.groupId)?.title}</span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button type="button" className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#A855F7] hover:bg-[#9333EA] text-white text-[11px] font-bold" onClick={() => {
+                    confirmStageGroupRestart(activeRun, graph);
+                    checkpoint.current = undefined;
+                    trial.current.clear();
+                    redraw(value => value + 1);
+                    playViewport.current?.focus({ preventScroll: true });
+                  }}><RotateCcw size={12} aria-hidden="true" />{l('Restart', '重新开始')}</button>
+                  <button type="button" className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[11px] font-semibold" onClick={stop}>
+                    <Square size={10} fill="currentColor" aria-hidden="true" />{t.stopBtn}
+                  </button>
+                </div>
               </div>}
               {activeRun?.finished && <div className="stage-team-ending absolute inset-0 bg-[#0B132B]/78 backdrop-blur-[2px] flex flex-col items-center justify-center p-4 text-center gap-2.5">
                 <div className={'text-xs font-bold uppercase tracking-wider ' +
@@ -1604,6 +1772,8 @@ type PaintView = {
   backgroundPreview?: BackgroundPreview;
   backgroundSelection?: BackgroundElement;
   emptyPreview?: boolean;
+  previewOutcome?: BoardNode;
+  previewBehavior?: StageRun;
 };
 type SpriteCache = WeakMap<HTMLImageElement, Map<string, ReturnType<typeof bakeStaticEffectsToCanvas>>>;
 
@@ -1615,20 +1785,41 @@ function paint(ctx: CanvasRenderingContext2D, width: number, height: number, sce
     return;
   }
   const { run, pan, zoom, time } = view;
+  const previewOutcome = view.mode === 'preview' ? view.previewOutcome : undefined;
+  const previewBehavior = view.mode === 'preview' ? view.previewBehavior : undefined;
+  const previewAppearance = stageOutcomeAppearance(previewOutcome);
+  const extras = previewOutcome ? stageOutcomeAssets(previewOutcome, view.props.assets).map((asset, index) =>
+    stageOutcomePlacement(asset, previewOutcome, scene, scene.placements.find(item => item.id === scene.entrySpawnId)?.x ?? 55, index)) : [];
+  if (previewBehavior) extras.push(...previewBehavior.entities.filter(item => item.runtimeSource === 'outcome'));
+  const changes = run?.assetChanges ?? (previewAppearance ? { [previewAppearance.assetId]: previewAppearance.change } : undefined);
+  const previewTone = previewOutcome && resolveOutcomeConfig(previewOutcome).visual;
+  const flare = run?.flareAt !== undefined ? Math.max(0, 1.4 - (time - run.flareAt) * 1.1)
+    : previewTone === 'celebrate' || previewTone === 'victory' ? .55 + .25 * Math.sin(time * 3.5) : 0;
   ctx.setTransform(width / VIEW_WIDTH, 0, 0, height / VIEW_HEIGHT, 0, 0);
   ctx.save();
   ctx.scale(zoom, zoom);
-  drawStageBackdrop(ctx, scene.theme ?? 'neutral', VIEW_WIDTH / zoom, VIEW_HEIGHT / zoom, scene.height - 28, time, 0, null);
+  drawStageBackdrop(ctx, scene.theme ?? 'neutral', VIEW_WIDTH / zoom, VIEW_HEIGHT / zoom, scene.height - 28, time, flare, null);
   ctx.translate(-pan, 0);
-  drawSceneBackground(ctx, scene, pan, VIEW_WIDTH / zoom, VIEW_HEIGHT / zoom, view.props.assets, images,
-    view.backgroundPreview?.placing && view.mode !== 'edit' ? undefined : view.backgroundPreview, run?.visualOutcomes, time);
+  const assets = view.props.assets;
+  const outcomeBackground = (run?.entities ?? extras).find(item => item.kind === 'background' && item.runtimeSource === 'outcome');
+  const backdrop = outcomeBackground?.assetId ? { ...scene, background: {
+    mode: 'free' as const, color: '#dbeafe', elements: [{ id: outcomeBackground.id, kind: 'image' as const,
+      assetId: outcomeBackground.assetId, x: 0, y: 0, width: scene.width, height: scene.height }],
+  } } : scene;
+  drawSceneBackground(ctx, backdrop, pan, VIEW_WIDTH / zoom, VIEW_HEIGHT / zoom, assets, images,
+    view.backgroundPreview?.placing && view.mode !== 'edit' ? undefined : view.backgroundPreview, run?.visualOutcomes, time, changes);
 
-  const drawAsset = (item: StageEntity, x: number, y: number, behavior?: ReturnType<typeof cardPreviewBehavior>, spin: -1 | 0 | 1 = 0, age = time) => {
-    const asset = view.props.assets.find(candidate => candidate.id === item.assetId);
-    const slot = asset?.states.find(state => state.id === asset.activeStateId) ?? asset?.states[0];
+  const drawAsset = (item: StageEntity, x: number, y: number, behavior?: ReturnType<typeof cardPreviewBehavior>, spin: -1 | 0 | 1 = 0, age = time, impact?: StageAssetChange) => {
+    const asset = assets.find(candidate => candidate.id === item.assetId);
+    const global = asset && changes?.[asset.id];
+    const local = impact ?? run?.entityAppearance[item.id];
+    const change = local ? { ...global, ...local, effects: mergeStageEffects(global?.effects, local.effects) } : global;
+    const slot = asset && stageAssetState(asset, change);
+    const startedAt = change?.startedAt;
+    const effectAge = startedAt === undefined ? age : Math.max(0, time - startedAt);
     const showPlacement = view.showInactivePlacements && (item.collected || item.open);
     const visual = !showPlacement && asset ? run?.visualOutcomes[asset.id] : undefined;
-    const sceneVisual = visual ? { run: visual, time } : undefined;
+    const sceneVisual = visual ? { run: visual, time } : startedAt === undefined;
     if (isHiddenByEffect(getOutcomeVisualEffects(slot?.visualEffects, visual, time))) return;
     const url = slot?.mediaKind === 'video' ? undefined : slot?.mediaUrl;
     const sprite = loadStageImage(url, images);
@@ -1645,8 +1836,8 @@ function paint(ctx: CanvasRenderingContext2D, width: number, height: number, sce
     }
     const rotation = item.rotation * Math.PI / 180;
     if (behavior) {
-      drawChallengeEntity(ctx, x, y, 13, behavior.visual, age, sprite, spin, baked, slot?.visualEffects,
-        { width: item.width, height: item.height, rotation }, sceneVisual);
+      drawChallengeEntity(ctx, x, y, 13, behavior.visual, effectAge, sprite, spin, baked, slot?.visualEffects,
+        { width: item.width, height: item.height, rotation }, sceneVisual, age);
     } else if (asset?.interfaceMode === 'text' && asset.typography) {
       ctx.save();
       ctx.translate(x, y);
@@ -1656,7 +1847,22 @@ function paint(ctx: CanvasRenderingContext2D, width: number, height: number, sce
       ctx.fillText(asset.typography.text, -item.width / 2, 4, item.width);
       ctx.restore();
     } else if (sprite) {
-      drawSpriteWithEffects(ctx, sprite, baked, x, y, item.width, item.height, slot?.visualEffects, time, rotation, 1, sceneVisual);
+      drawSpriteWithEffects(ctx, sprite, baked, x, y, item.width, item.height, slot?.visualEffects, startedAt === undefined ? time : effectAge, rotation, 1, sceneVisual);
+    } else if (asset && item.kind === 'decoration' && item.runtimeSource === 'outcome') {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.scale(item.width / 38, item.height / 38);
+      ctx.fillStyle = asset.categoryId === 'effects' ? '#F59E0B' : '#10B981';
+      ctx.beginPath(); ctx.roundRect(-22, -13, 44, 26, 8); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,.65)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '700 9px "Plus Jakarta Sans", system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(asset.name.slice(0, 8), 0, 0);
+      ctx.restore();
     } else {
       ctx.save();
       ctx.translate(x, y);
@@ -1670,8 +1876,8 @@ function paint(ctx: CanvasRenderingContext2D, width: number, height: number, sce
   const editing = view.mode === 'edit';
   const activeById = editing && run ? new Map(run.entities.map(item => [item.id, item])) : undefined;
   const placements: StageEntity[] = activeById
-    ? scene.placements.map(item => stageEditPose(item, activeById.get(item.id), view.trial?.get(item.id), view.trialEditing))
-    : run?.entities ?? scene.placements;
+    ? [...scene.placements.map(item => stageEditPose(item, activeById.get(item.id), view.trial?.get(item.id), view.trialEditing)), ...run!.entities.filter(item => item.runtimeSource)]
+    : run?.entities ?? [...scene.placements, ...extras];
   if (view.grid) {
     ctx.fillStyle = '#b8cadf';
     for (let x = Math.floor(pan / 20) * 20; x < pan + VIEW_WIDTH / zoom; x += 20) {
@@ -1683,21 +1889,43 @@ function paint(ctx: CanvasRenderingContext2D, width: number, height: number, sce
   for (const item of layered) {
     if (item.isHidden || screenObject(item.kind) || item.kind === 'background' || (!editing && run && !isActive(item, run))) continue;
     if (isHelper(item)) {
-      if (item.kind === 'spawn' && !run && item.id === scene.entrySpawnId && item.assetId) drawAsset(item, item.x, item.y);
+      if (item.kind === 'spawn' && !run && item.id === scene.entrySpawnId && item.assetId) {
+        const y = editing ? item.y : item.y + Math.sin(time * 4.5) * 1.5;
+        if (!editing && previewTone === 'hurt') {
+          ctx.strokeStyle = 'rgba(251, 113, 133, .8)';
+          ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.arc(item.x, y, 24 + Math.sin(time * 6) * 2, 0, Math.PI * 2); ctx.stroke();
+        }
+        drawAsset(item, item.x, y);
+      }
       continue;
     }
-    const card = item.kind === 'challenge' && view.graph.nodes.find(node => node.id === item.nodeId);
+    const source = item.kind === 'challenge' && (item.runtimeCard ?? view.graph.nodes.find(node => node.id === item.nodeId));
+    const effectiveRun = run ?? previewBehavior;
+    const card = effectiveRun && source ? runtimeCard(effectiveRun, source) : source;
     const behavior = card ? cardPreviewBehavior(card) : undefined;
     if (behavior?.isSceneOnly) continue;
     const selected = editing && item.id === view.selectedId;
     const age = run ? Math.max(0, time - (run.activationTimes[item.id] ?? run.entryTime)) : time;
     const motion = view.mode === 'preview' && card && behavior
-      ? { ...item, ...challengeMotion(item, behavior, challengeSpeed(item, card, behavior), scene, age, true) }
+      ? { ...item, ...challengeMotion(item, behavior, challengeSpeed(item, card, behavior, assets.find(asset => asset.id === item.assetId)), scene, age, true) }
       : item;
     const spriteRadius = Math.hypot(item.width, item.height) / 2;
     const spriteVisible = motion.x + spriteRadius >= pan && motion.x - spriteRadius <= pan + VIEW_WIDTH / zoom;
     if (behavior && (view.mode === 'preview' || selected && editing)) {
       drawBehaviorGuide(ctx, motion, item, behavior, zoom, editing ? 0 : time);
+    }
+    if (behavior?.fires && view.mode === 'preview') {
+      const vertical = behavior.fireDirection === 'up' || behavior.fireDirection === 'down';
+      const dx = vertical ? 0 : behavior.fireDirection === 'right' ? 1 : -1;
+      const dy = vertical ? behavior.fireDirection === 'down' ? 1 : -1 : 0;
+      for (const offset of [0, .5]) {
+        const progress = (time * .9 * (behavior.projectileSpeed / 5) + offset) % 1;
+        ctx.save();
+        ctx.globalAlpha = progress > .85 ? (1 - progress) / .15 : 1;
+        drawStageFireball(ctx, motion.x + dx * (14 + progress * 100), motion.y + dy * (14 + progress * 100), dx, dy);
+        ctx.restore();
+      }
     }
     const inactive = motion.collected || motion.open;
     if (spriteVisible && (!inactive || view.showInactivePlacements)) {
@@ -1705,7 +1933,23 @@ function paint(ctx: CanvasRenderingContext2D, width: number, height: number, sce
         ctx.save();
         ctx.globalAlpha *= .5;
       }
-      drawAsset(item, motion.x, motion.y, behavior, motion.spin, age);
+      if (item.runtimeSource === 'outcome' && item.kind === 'decoration' && !inactive) {
+        const effect = assets.find(asset => asset.id === item.assetId)?.categoryId === 'effects';
+        const progress = run ? Math.min(1, age / .35) : 1;
+        const scale = progress >= 1 ? 1 : .45 + .55 * (1 - (1 - progress) ** 3) * (1 + .14 * Math.sin(progress * Math.PI));
+        const y = motion.y + Math.sin(time * (effect ? 3.8 : 3) + item.x) * (effect ? 3.5 : 1.5);
+        const change = item.assetId ? changes?.[item.assetId] : undefined;
+        if (effect && !isHiddenByEffect(change?.effects)) {
+          const aura = ctx.createRadialGradient(motion.x, y, 4, motion.x, y, 32);
+          aura.addColorStop(0, 'rgba(251, 197, 61, .42)');
+          aura.addColorStop(1, 'rgba(251, 197, 61, 0)');
+          ctx.fillStyle = aura;
+          ctx.beginPath(); ctx.arc(motion.x, y, 32, 0, Math.PI * 2); ctx.fill();
+        }
+        drawAsset({ ...item, width: item.width * scale, height: item.height * scale }, motion.x, y, undefined, 0, age);
+      } else {
+        drawAsset(item, motion.x, motion.y, behavior, motion.spin, age);
+      }
       if (inactive) ctx.restore();
     }
     if (!selected || (inactive && !view.showInactivePlacements)) continue;
@@ -1719,24 +1963,45 @@ function paint(ctx: CanvasRenderingContext2D, width: number, height: number, sce
 
   const spawn = run && scene.placements.find(item => item.id === scene.entrySpawnId);
   if (run && spawn && spawn.assetId && !spawn.isHidden) {
-    const hero = { ...spawn, x: run.player.x, y: run.player.y + (run.player.height - spawn.height) / 2 };
+    const crouching = (run.crouchUntil ?? 0) > run.time;
+    const height = crouching ? spawn.height * (28 / 42) : spawn.height;
+    const bob = run.player.grounded ? Math.sin(time * 4.5) * 1.5 : 0;
+    const hero = { ...spawn, width: crouching ? spawn.width * (46 / 42) : spawn.width, height, x: run.player.x, y: run.player.y + (run.player.height - height) / 2 + bob };
+    const ground = scene.height - 28;
+    const shadow = Math.max(.35, 1 - Math.max(0, ground - run.player.y - run.player.height / 2) / 120);
+    ctx.fillStyle = 'rgba(11, 19, 43, .35)';
+    ctx.beginPath(); ctx.ellipse(hero.x, ground + 2, 15 * shadow, 3.5 * shadow, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.save();
+    if ((run.hurtUntil ?? 0) > time && Math.floor(time * 24) % 2 === 0) ctx.globalAlpha *= .45;
     drawAsset(hero, hero.x, hero.y);
+    ctx.restore();
   }
   if (run) {
-    ctx.fillStyle = '#38bdf8';
-    ctx.shadowColor = '#7dd3fc';
-    ctx.shadowBlur = 6;
     for (const wave of run.waves) {
-      ctx.beginPath();
-      ctx.ellipse(wave.x, wave.y, 9, 4, 0, 0, Math.PI * 2);
-      ctx.fill();
+      const angle = Math.atan2(wave.vy, wave.vx);
+      ctx.strokeStyle = '#38BDF8';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath(); ctx.arc(wave.x, wave.y, 12, angle - Math.PI * .4, angle + Math.PI * .4); ctx.stroke();
+    }
+    for (const projectile of run.projectiles) {
+      drawStageFireball(ctx, projectile.x, projectile.y, projectile.vx, projectile.vy);
     }
     if (run.guardUntil && run.guardUntil > run.time) {
-      ctx.strokeStyle = '#38bdf8';
+      const { x, y } = run.player;
+      const shield = ctx.createRadialGradient(x + 2, y, 6, x + 2, y, 28);
+      shield.addColorStop(0, 'rgba(56, 189, 248, .12)');
+      shield.addColorStop(.8, 'rgba(56, 189, 248, .48)');
+      shield.addColorStop(1, 'rgba(186, 230, 253, .85)');
+      ctx.fillStyle = shield;
+      ctx.strokeStyle = '#7DD3FC';
       ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.ellipse(run.player.x, run.player.y, 17, 22, 0, 0, Math.PI * 2);
-      ctx.stroke();
+      ctx.beginPath(); ctx.arc(x + 2, y, 27, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    for (const { item, change, at } of run.impactVisuals) {
+      if (time - at > .85 || item.isHidden) continue;
+      const card = item.runtimeCard ?? view.graph.nodes.find(node => node.id === item.nodeId);
+      const behavior = card?.kind === 'challenge' ? cardPreviewBehavior(card) : undefined;
+      drawAsset(item, item.x, item.y, behavior, item.spin, Math.max(0, time - at), change);
     }
   }
   ctx.restore();
@@ -1768,7 +2033,8 @@ function paint(ctx: CanvasRenderingContext2D, width: number, height: number, sce
     if (item.kind === 'hud') {
       const binding = view.props.assets.find(asset => asset.id === item.assetId && asset.categoryId === 'interface')?.displayBinding;
       const hasBoundReadout = binding && (run?.variables ?? view.props.variables).some(entry => entry.variable.id === binding.variableId);
-      if (item.assetId && !hasBoundReadout) drawAsset(item, position.x, position.y);
+      const asset = assets.find(candidate => candidate.id === item.assetId);
+      if (item.assetId && !hasBoundReadout && !asset?.interfaceMode && !asset?.contentSlot) drawAsset(item, position.x, position.y);
       if (item.hud) {
         ctx.font = 'bold 14px sans-serif';
         ctx.fillStyle = '#f8fafc';
@@ -1805,8 +2071,8 @@ function paint(ctx: CanvasRenderingContext2D, width: number, height: number, sce
       ctx.lineWidth = 1.4 / scale;
       ctx.strokeRect(box.x, box.y, box.width, box.height);
       ctx.restore();
-      if (selected.kind === 'challenge' && view.bounds) drawColliderOutline(ctx, selected, scale);
-      for (const handle of stageHandles(selected, scale, view.bounds)) drawStageHandle(ctx, handle, scale);
+      if (selected.kind === 'challenge' && (view.bounds || selected.runtimeSource)) drawColliderOutline(ctx, selected, scale);
+      if (!selected.runtimeSource) for (const handle of stageHandles(selected, scale, view.bounds)) drawStageHandle(ctx, handle, scale);
       ctx.restore();
     }
   }
