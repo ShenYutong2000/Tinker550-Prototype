@@ -15,8 +15,11 @@ import {
   FilePlus2,
   FileText,
   FolderOpen,
+  Pause,
   Pencil,
+  Play,
   Redo2,
+  RotateCcw,
   Save,
   Trash2,
   Undo2,
@@ -147,12 +150,15 @@ import { AssetsPanel, type AiPlacedNotice } from './asset-library/AssetsPanel';
 import { DesignBoard } from './design-board/DesignBoard';
 import {
   FloatingGuidance,
+  getGuidanceStepInfo,
   inferGuidanceEvent,
+  normalizeGuidancePhase,
   type GuidanceActionChoice,
   type GuidanceChallengeChoice,
   type GuidanceOutcomeDetail,
   type GuidanceOutcomeDimension,
   type GuidancePhase,
+  type GuidanceProgressState,
 } from './guidance/FloatingGuidance';
 import { StageEditor } from './playtest/StageEditor';
 import { applyStageAssetVariant, createScene, createStageAssetVariant, exposedParameters, patchScenePlacement, projectBoardScenes, resolveStageParameter, type Placement, type Scene, type StageBoardSelection, type StageBoardTarget , getStageParameters } from './playtest/stageProject';
@@ -216,7 +222,7 @@ export function StudioWorkspace({
   const [saveToast, setSaveToast] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [stageLoadId, setStageLoadId] = useState(0);
-  const [activeTopMenu, setActiveTopMenu] = useState<'file' | 'edit' | null>(null);
+  const [activeTopMenu, setActiveTopMenu] = useState<'file' | 'edit' | 'guide' | null>(null);
   const [savePromptModal, setSavePromptModal] = useState<{
     mode: 'open' | 'new';
     draftName: string;
@@ -617,26 +623,65 @@ export function StudioWorkspace({
     });
   }, [nodes, edges]);
 
-  // Contextual Step-by-Step Floating Guidance (moves dynamically with unlocked areas)
-  const [guidancePhase, setGuidancePhase] = useState<GuidancePhase>(() =>
-    initialProject &&
-    (initialProject.nodes.length > 0 || (initialProject.assetItems?.length ?? 0) > 0)
-      ? 'done'
-      : 'ask-hero',
+  // Contextual Step-by-Step Floating Guidance (persists per-project tutorial progress)
+  const initialGuidance: GuidanceProgressState = (() => {
+    if (initialProject?.guidanceProgress) {
+      const gp = initialProject.guidanceProgress;
+      const phase = normalizeGuidancePhase(gp.phase);
+      return {
+        ...gp,
+        phase,
+        completed: Boolean(gp.completed || phase === 'done'),
+        dismissed: Boolean(gp.dismissed && phase !== 'done'),
+      };
+    }
+    if (
+      initialProject &&
+      (initialProject.nodes.length > 0 || (initialProject.assetItems?.length ?? 0) > 0)
+    ) {
+      return { phase: 'done', completed: true, dismissed: false };
+    }
+    return { phase: 'ask-hero', completed: false, dismissed: false };
+  })();
+
+  const [guidancePhase, setGuidancePhase] = useState<GuidancePhase>(initialGuidance.phase);
+  const [guidanceDismissed, setGuidanceDismissed] = useState<boolean>(
+    Boolean(initialGuidance.dismissed),
   );
-  const [guidedHeroAssetId, setGuidedHeroAssetId] = useState<string | null>(null);
-  const [guidedObjectAssetId, setGuidedObjectAssetId] = useState<string | null>(null);
-  const [guidedActionChoice, setGuidedActionChoice] = useState<GuidanceActionChoice | null>(null);
+  const [guidanceCompleted, setGuidanceCompleted] = useState<boolean>(
+    Boolean(initialGuidance.completed),
+  );
+  const [guidedHeroAssetId, setGuidedHeroAssetId] = useState<string | null>(
+    initialGuidance.heroAssetId ?? null,
+  );
+  const [guidedObjectAssetId, setGuidedObjectAssetId] = useState<string | null>(
+    initialGuidance.objectAssetId ?? null,
+  );
+  const [guidedActionChoice, setGuidedActionChoice] = useState<GuidanceActionChoice | null>(
+    initialGuidance.actionChoice ?? null,
+  );
   const [guidedChallengeChoice, setGuidedChallengeChoice] =
-    useState<GuidanceChallengeChoice | null>(null);
-  const [guidedActionNodeId, setGuidedActionNodeId] = useState<string | null>(null);
-  const [guidedChallengeNodeId, setGuidedChallengeNodeId] = useState<string | null>(null);
-  const [guidedOutcomeNodeId, setGuidedOutcomeNodeId] = useState<string | null>(null);
-  const [guidedOutcomeEdgeId, setGuidedOutcomeEdgeId] = useState<string | null>(null);
+    useState<GuidanceChallengeChoice | null>(initialGuidance.challengeChoice ?? null);
+  const [guidedActionNodeId, setGuidedActionNodeId] = useState<string | null>(
+    initialGuidance.actionNodeId ?? null,
+  );
+  const [guidedChallengeNodeId, setGuidedChallengeNodeId] = useState<string | null>(
+    initialGuidance.challengeNodeId ?? null,
+  );
+  const [guidedOutcomeNodeId, setGuidedOutcomeNodeId] = useState<string | null>(
+    initialGuidance.outcomeNodeId ?? null,
+  );
+  const [guidedOutcomeEdgeId, setGuidedOutcomeEdgeId] = useState<string | null>(
+    initialGuidance.outcomeEdgeId ?? null,
+  );
   const [guidedOutcomeDimension, setGuidedOutcomeDimension] =
-    useState<GuidanceOutcomeDimension | null>(null);
-  const [guidedScoreInitial, setGuidedScoreInitial] = useState(0);
-  const [guidedScoreDelta, setGuidedScoreDelta] = useState(10);
+    useState<GuidanceOutcomeDimension | null>(initialGuidance.outcomeDimension ?? null);
+  const [guidedScoreInitial, setGuidedScoreInitial] = useState(
+    initialGuidance.scoreInitial ?? 0,
+  );
+  const [guidedScoreDelta, setGuidedScoreDelta] = useState(
+    initialGuidance.scoreDelta ?? 10,
+  );
   const [guidedOutcomeTriggerCount, setGuidedOutcomeTriggerCount] = useState(0);
   const [gameFeeling, setGameFeeling] = useState<string>(
     () => initialProject?.gameFeeling ?? '',
@@ -649,9 +694,49 @@ export function StudioWorkspace({
   const GUIDANCE_PLAY_TARGET_COUNT = 3;
   const guidancePhaseRef = useRef(guidancePhase);
   guidancePhaseRef.current = guidancePhase;
+  const guidanceDismissedRef = useRef(guidanceDismissed);
+  guidanceDismissedRef.current = guidanceDismissed;
+  const guidanceProgressSnapshot: GuidanceProgressState = useMemo(
+    () => ({
+      phase: guidancePhase,
+      dismissed: guidanceDismissed,
+      completed: guidanceCompleted,
+      heroAssetId: guidedHeroAssetId,
+      objectAssetId: guidedObjectAssetId,
+      actionChoice: guidedActionChoice,
+      challengeChoice: guidedChallengeChoice,
+      actionNodeId: guidedActionNodeId,
+      challengeNodeId: guidedChallengeNodeId,
+      outcomeNodeId: guidedOutcomeNodeId,
+      outcomeEdgeId: guidedOutcomeEdgeId,
+      outcomeDimension: guidedOutcomeDimension,
+      scoreInitial: guidedScoreInitial,
+      scoreDelta: guidedScoreDelta,
+    }),
+    [
+      guidancePhase,
+      guidanceDismissed,
+      guidanceCompleted,
+      guidedHeroAssetId,
+      guidedObjectAssetId,
+      guidedActionChoice,
+      guidedChallengeChoice,
+      guidedActionNodeId,
+      guidedChallengeNodeId,
+      guidedOutcomeNodeId,
+      guidedOutcomeEdgeId,
+      guidedOutcomeDimension,
+      guidedScoreInitial,
+      guidedScoreDelta,
+    ],
+  );
+  const guidanceProgressRef = useRef<GuidanceProgressState>(guidanceProgressSnapshot);
+  guidanceProgressRef.current = guidanceProgressSnapshot;
+  const isGuidanceActive = !guidanceDismissed && guidancePhase !== 'done';
   const guidanceCelebrateTimerRef = useRef<number | null>(null);
 
   const handleLiveActionExecuted = useCallback((_actionNodeId: string) => {
+    if (guidanceDismissedRef.current) return;
     const p = guidancePhaseRef.current;
     if (p === 'play-try') {
       setGuidedPlayActionCount((prev) => {
@@ -700,7 +785,7 @@ export function StudioWorkspace({
   }, []);
 
   const handleOutcomeExecuted = useCallback((outcomeNodeId: string) => {
-    if (guidancePhaseRef.current !== 'play-test-final') return;
+    if (guidanceDismissedRef.current || guidancePhaseRef.current !== 'play-test-final') return;
     if (guidedOutcomeNodeId && outcomeNodeId !== guidedOutcomeNodeId) return;
     setGuidedOutcomeTriggerCount((prev) => {
       const next = prev + 1;
@@ -718,7 +803,7 @@ export function StudioWorkspace({
 
   // Step 6: During 'play-test-disconnected', require Play + 3 presses of the action key (even though hero is unlinked!)
   useEffect(() => {
-    if (guidancePhase !== 'play-test-disconnected' || studioPlayMode !== 'playing') return;
+    if (!isGuidanceActive || guidancePhase !== 'play-test-disconnected' || studioPlayMode !== 'playing') return;
     const guidedNode = guidedActionNodeId
       ? nodesRef.current.find((n) => n.id === guidedActionNodeId)
       : null;
@@ -766,11 +851,11 @@ export function StudioWorkspace({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [guidancePhase, studioPlayMode, guidedActionNodeId, guidedActionChoice]);
+  }, [isGuidanceActive, guidancePhase, studioPlayMode, guidedActionNodeId, guidedActionChoice]);
 
   // Step 7A: Auto-advance as soon as user connects Action <-> Challenge
   useEffect(() => {
-    if (guidancePhase !== 'connect-action-challenge') return;
+    if (!isGuidanceActive || guidancePhase !== 'connect-action-challenge') return;
     if (!guidedActionNodeId || !guidedChallengeNodeId) return;
     const hasLink = edges.some(
       (e) =>
@@ -783,11 +868,11 @@ export function StudioWorkspace({
       setRightOpen(true);
       setGuidancePhase('play-test-connected');
     }
-  }, [edges, guidancePhase, guidedActionNodeId, guidedChallengeNodeId]);
+  }, [edges, isGuidanceActive, guidancePhase, guidedActionNodeId, guidedChallengeNodeId]);
 
   // Step 8D: Auto-advance as soon as user connects Challenge/Action -> Outcome (prefer Challenge -> Outcome)
   useEffect(() => {
-    if (guidancePhase !== 'connect-outcome') return;
+    if (!isGuidanceActive || guidancePhase !== 'connect-outcome') return;
     if (!guidedOutcomeNodeId) return;
     const linkedEdge =
       edges.find(
@@ -801,7 +886,7 @@ export function StudioWorkspace({
       setBoardFocusTarget({ edgeId: linkedEdge.id, nonce: Date.now() });
       setGuidancePhase('edge-type-tip');
     }
-  }, [edges, guidancePhase, guidedActionNodeId, guidedChallengeNodeId, guidedOutcomeNodeId]);
+  }, [edges, isGuidanceActive, guidancePhase, guidedActionNodeId, guidedChallengeNodeId, guidedOutcomeNodeId]);
 
   // Keep guidedOutcomeEdgeId synced if user deletes & redraws the Outcome arrow during Step 8
   useEffect(() => {
@@ -822,7 +907,7 @@ export function StudioWorkspace({
   // Step 8F: During 'play-test-unconditional', when Outcome is connected from Challenge (no condition),
   // it fires on Wave 1 (t=0s) and Wave 2 (t=2.5s) automatically — give ~3.4s so student sees both trigger, then show Aha! card
   useEffect(() => {
-    if (guidancePhase !== 'play-test-unconditional' || studioPlayMode !== 'playing') return;
+    if (!isGuidanceActive || guidancePhase !== 'play-test-unconditional' || studioPlayMode !== 'playing') return;
     const outcomeEdge =
       (guidedOutcomeEdgeId ? edges.find((e) => e.id === guidedOutcomeEdgeId) : undefined) ??
       (guidedOutcomeNodeId
@@ -831,16 +916,16 @@ export function StudioWorkspace({
         : undefined);
     if (!outcomeEdge || outcomeEdge.fromId !== guidedChallengeNodeId) return;
     const timer = window.setTimeout(() => {
-      if (guidancePhaseRef.current === 'play-test-unconditional') {
+      if (!guidanceDismissedRef.current && guidancePhaseRef.current === 'play-test-unconditional') {
         setGuidancePhase('discover-need-condition');
       }
     }, 3400);
     return () => window.clearTimeout(timer);
-  }, [edges, guidancePhase, guidedChallengeNodeId, guidedOutcomeEdgeId, guidedOutcomeNodeId, studioPlayMode]);
+  }, [edges, isGuidanceActive, guidancePhase, guidedChallengeNodeId, guidedOutcomeEdgeId, guidedOutcomeNodeId, studioPlayMode]);
 
   // Step 8H: Auto-advance as soon as user adds a condition onto the Outcome arrow
   useEffect(() => {
-    if (guidancePhase !== 'add-edge-condition') return;
+    if (!isGuidanceActive || guidancePhase !== 'add-edge-condition') return;
     if (!guidedOutcomeNodeId) return;
     const outcomeEdge =
       (guidedOutcomeEdgeId ? edges.find((e) => e.id === guidedOutcomeEdgeId) : undefined) ??
@@ -855,10 +940,15 @@ export function StudioWorkspace({
       Boolean(outcomeEdge.conditionGroup && outcomeEdge.conditionGroup.clauses.length > 0);
     if (hasCond) {
       setGuidedOutcomeEdgeId(outcomeEdge.id);
-      setGuidancePhase('condition-unlocked');
+      setRightOpen(true);
+      setGuidedOutcomeTriggerCount(0);
+      setGuidedPlayActionCount(0);
+      setStopPlayNonce((n) => n + 1);
+      setGuidancePhase('play-test-final');
     }
   }, [
     edges,
+    isGuidanceActive,
     guidancePhase,
     guidedActionNodeId,
     guidedChallengeNodeId,
@@ -878,7 +968,7 @@ export function StudioWorkspace({
       setSelectedAssetId(hero.id);
       setAssetEditorTab('looks');
       setStateManagerOpen(false);
-      setGuidancePhase('hero-unlocked');
+      setGuidancePhase('name-hero');
     },
     [lang, recordHistorySnapshot],
   );
@@ -908,7 +998,7 @@ export function StudioWorkspace({
       setSelectedAssetId(obj.id);
       setAssetEditorTab('looks');
       setStateManagerOpen(false);
-      setGuidancePhase('object-unlocked');
+      setGuidancePhase('name-object');
     },
     [lang, recordHistorySnapshot],
   );
@@ -1008,7 +1098,8 @@ export function StudioWorkspace({
       setAutoFocusNodeId(null);
       setBoardFocusTarget({ nodeId: id, nonce: Date.now() });
       setChecklist((c) => ({ ...c, addedFirstCard: true }));
-      setGuidancePhase('action-unlocked');
+      setRightOpen(true);
+      setGuidancePhase('play-intro');
     },
     [commitBoardState, guidedHeroAssetId, lang],
   );
@@ -1100,7 +1191,10 @@ export function StudioWorkspace({
       setSelectedNodeId(id);
       setAutoFocusNodeId(null);
       setBoardFocusTarget({ nodeId: id, nonce: Date.now() });
-      setGuidancePhase('challenge-unlocked');
+      setGuidedPlayActionCount(0);
+      setStopPlayNonce((n) => n + 1);
+      setRightOpen(true);
+      setGuidancePhase('play-test-disconnected');
     },
     [commitBoardState, guidedActionNodeId, guidedObjectAssetId, lang],
   );
@@ -1137,8 +1231,8 @@ export function StudioWorkspace({
         setPlayValues((prev) => ({ ...prev, [newScoreVar.id]: cleanVal }));
       }
       setSelectedAssetId(null);
-      setStateManagerOpen(true);
-      setGuidancePhase('property-unlocked');
+      setStateManagerOpen(false);
+      setGuidancePhase('ask-outcome-detail');
     },
     [recordHistorySnapshot],
   );
@@ -1323,7 +1417,7 @@ export function StudioWorkspace({
       setSelectedNodeId(id);
       setAutoFocusNodeId(null);
       setBoardFocusTarget({ nodeId: id, nonce: Date.now() });
-      setGuidancePhase('outcome-unlocked');
+      setGuidancePhase('connect-outcome');
     },
     [
       commitBoardState,
@@ -3700,15 +3794,21 @@ export function StudioWorkspace({
     id, name, updatedAt: Date.now(), nodes: nodesRef.current, edges: edgesRef.current,
     comboFrames: comboFramesRef.current, assetFolders: assetFoldersRef.current, assetItems: assetItemsRef.current,
     mediaAssets: mediaAssetsRef.current, globalVariables: globalVariablesRef.current,
-    unlockedVisualEffects: unlockedVisualEffectsRef.current, gameFeeling: gameFeelingRef.current.trim() || undefined, scenes: sceneDrafts,
+    unlockedVisualEffects: unlockedVisualEffectsRef.current, gameFeeling: gameFeelingRef.current.trim() || undefined,
+    guidanceProgress: guidanceProgressRef.current,
+    scenes: sceneDrafts,
   }), [projectId, projectName, sceneDrafts]);
   useEffect(() => {
-    if (!initialProject && !nodes.length && !assetItems.length && !stageHistory.past.length && !globalVariables.length) return;
+    const hasProgressChange =
+      guidanceProgressSnapshot.phase !== 'ask-hero' ||
+      Boolean(guidanceProgressSnapshot.dismissed) ||
+      Boolean(guidanceProgressSnapshot.completed);
+    if (!initialProject && !nodes.length && !assetItems.length && !stageHistory.past.length && !globalVariables.length && !hasProgressChange) return;
     const timer = window.setTimeout(() => {
       void saveGameProject(currentGame()).catch(() => setProjectError(lang === 'zh' ? '自动保存失败' : 'Autosave failed'));
     }, 220);
     return () => window.clearTimeout(timer);
-  }, [currentGame, nodes, edges, assetItems, assetFolders, comboFrames, globalVariables, mediaAssets, unlockedVisualEffects, gameFeeling, initialProject, stageHistory.past.length, lang]);
+  }, [currentGame, nodes, edges, assetItems, assetFolders, comboFrames, globalVariables, mediaAssets, unlockedVisualEffects, gameFeeling, guidanceProgressSnapshot, initialProject, stageHistory.past.length, lang]);
 
   const saveCurrentGameWithName = useCallback(
     async (nameOverride?: string, saveAsNewCopy = false) => {
@@ -3745,6 +3845,35 @@ export function StudioWorkspace({
     saveCurrentGameWithName(undefined, false);
   }, [saveCurrentGameWithName]);
 
+  const showGuidanceContext = useCallback((progress: GuidanceProgressState) => {
+    const { phase, heroAssetId, objectAssetId, outcomeEdgeId } = progress;
+    if (phase === 'name-hero' || phase === 'name-object') {
+      const assetId = phase === 'name-hero' ? heroAssetId : objectAssetId;
+      if (assetId && assetItemsRef.current.some(asset => asset.id === assetId)) {
+        setLeftOpen(true);
+        setSelectedAssetId(assetId);
+        setAssetEditorTab('looks');
+      } else {
+        setGuidancePhase(phase === 'name-hero' ? 'ask-hero' : 'ask-object');
+      }
+    } else if (
+      phase.startsWith('play-') || phase === 'discover-need-condition'
+    ) {
+      setRightOpen(true);
+    } else if (phase === 'tool-help-tip') {
+      setLeftOpen(true);
+      setRightOpen(true);
+    } else if ((phase === 'edge-type-tip' || phase === 'add-edge-condition') && outcomeEdgeId) {
+      setBoardFocusTarget({ edgeId: outcomeEdgeId, nonce: Date.now() });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (initialProject?.guidanceProgress && !initialProject.guidanceProgress.dismissed) {
+      showGuidanceContext(guidanceProgressRef.current);
+    }
+  }, [initialProject, showGuidanceContext]);
+
   const handleLoadProject = useCallback(
     (proj: SavedGameProject) => {
       const nextNodes = proj.nodes ?? [];
@@ -3756,6 +3885,10 @@ export function StudioWorkspace({
       const nextGlobals = proj.globalVariables ?? [];
       const nextEffects = proj.unlockedVisualEffects ?? [];
 
+      if (guidanceCelebrateTimerRef.current !== null) {
+        window.clearTimeout(guidanceCelebrateTimerRef.current);
+        guidanceCelebrateTimerRef.current = null;
+      }
       setStageLoadId(value => value + 1);
       dispatchStageHistory({ type: 'load', scenes: proj.scenes?.length ? proj.scenes : [createScene(lang === 'zh' ? '第一关' : 'Level 1', lang === 'zh' ? '玩家出生点' : 'Player spawn')] });
       setStageAssetDraft(null);
@@ -3795,9 +3928,46 @@ export function StudioWorkspace({
       setSelectedNodeId(null);
       setSelectedAssetId(null);
       setStateManagerOpen(false);
-      setGuidancePhase('done');
+      if (proj.guidanceProgress) {
+        const gp = proj.guidanceProgress;
+        const normalizedPhase = normalizeGuidancePhase(gp.phase);
+        const isDone = normalizedPhase === 'done';
+        setGuidancePhase(normalizedPhase);
+        setGuidanceDismissed(Boolean(gp.dismissed && !isDone));
+        setGuidanceCompleted(Boolean(gp.completed || isDone));
+        setGuidedHeroAssetId(gp.heroAssetId ?? null);
+        setGuidedObjectAssetId(gp.objectAssetId ?? null);
+        setGuidedActionChoice(gp.actionChoice ?? null);
+        setGuidedChallengeChoice(gp.challengeChoice ?? null);
+        setGuidedActionNodeId(gp.actionNodeId ?? null);
+        setGuidedChallengeNodeId(gp.challengeNodeId ?? null);
+        setGuidedOutcomeNodeId(gp.outcomeNodeId ?? null);
+        setGuidedOutcomeEdgeId(gp.outcomeEdgeId ?? null);
+        setGuidedOutcomeDimension(gp.outcomeDimension ?? null);
+        setGuidedScoreInitial(gp.scoreInitial ?? 0);
+        setGuidedScoreDelta(gp.scoreDelta ?? 10);
+        if (!gp.dismissed) showGuidanceContext({ ...gp, phase: normalizedPhase });
+      } else {
+        const hasContent = nextNodes.length > 0 || nextItems.length > 0;
+        setGuidancePhase(hasContent ? 'done' : 'ask-hero');
+        setGuidanceDismissed(false);
+        setGuidanceCompleted(hasContent);
+        setGuidedHeroAssetId(null);
+        setGuidedObjectAssetId(null);
+        setGuidedActionChoice(null);
+        setGuidedChallengeChoice(null);
+        setGuidedActionNodeId(null);
+        setGuidedChallengeNodeId(null);
+        setGuidedOutcomeNodeId(null);
+        setGuidedOutcomeEdgeId(null);
+        setGuidedOutcomeDimension(null);
+        setGuidedScoreInitial(0);
+        setGuidedScoreDelta(10);
+      }
+      setGuidedOutcomeTriggerCount(0);
+      setGuidedPlayActionCount(0);
       setIsDirty(false);
-      setSpotlightStage(nextNodes.length > 0 ? 'free' : 'focus-build');
+      setSpotlightStage(nextNodes.length > 0 || proj.guidanceProgress ? 'free' : 'focus-build');
       setChecklist({
         addedFirstCard: nextNodes.length > 0,
         connectedCards: nextEdges.length > 0,
@@ -3811,7 +3981,7 @@ export function StudioWorkspace({
       setSavePromptModal(null);
       setSaveAsModal(null);
     },
-    [commitBoardState, lang, resetHistory],
+    [commitBoardState, lang, resetHistory, showGuidanceContext],
   );
 
   const handleDeleteSavedProjectItem = useCallback((id: string) => {
@@ -3894,7 +4064,7 @@ export function StudioWorkspace({
     }
   };
 
-  const handleReplayGuide = () => {
+  const handleRestartGuide = useCallback(() => {
     if (guidanceCelebrateTimerRef.current !== null) {
       window.clearTimeout(guidanceCelebrateTimerRef.current);
       guidanceCelebrateTimerRef.current = null;
@@ -3913,8 +4083,29 @@ export function StudioWorkspace({
     setSelectedAssetId(null);
     setStateManagerOpen(false);
     setSpotlightStage('free');
+    setGuidanceDismissed(false);
     setGuidancePhase('ask-hero');
-  };
+    setActiveTopMenu(null);
+  }, []);
+
+  const handlePauseGuide = useCallback(() => {
+    if (guidanceCelebrateTimerRef.current !== null) {
+      window.clearTimeout(guidanceCelebrateTimerRef.current);
+      guidanceCelebrateTimerRef.current = null;
+    }
+    setGuidanceDismissed(true);
+    setActiveTopMenu(null);
+  }, []);
+
+  const handleResumeGuide = useCallback(() => {
+    setActiveTopMenu(null);
+    if (guidancePhaseRef.current === 'done') {
+      handleRestartGuide();
+      return;
+    }
+    showGuidanceContext(guidanceProgressRef.current);
+    setGuidanceDismissed(false);
+  }, [handleRestartGuide, showGuidanceContext]);
 
   const isTopBarDimmed = spotlightStage !== 'free';
 
@@ -4248,28 +4439,189 @@ export function StudioWorkspace({
             )}
           </div>
 
-          {spotlightStage === 'free' && (
-            <div className="relative group/toptool">
-              <button
-                type="button"
-                onClick={handleReplayGuide}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-[#475569] hover:text-[#14244B] hover:bg-[#F1F5F9] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
-              >
-                <Compass className="w-3.5 h-3.5 text-[#4E9AE3]" aria-hidden="true" />
-                <span>{t.replayGuide}</span>
-              </button>
-              <div className="pointer-events-none opacity-0 group-hover/toptool:opacity-100 transition-opacity duration-150 absolute top-full right-0 mt-2 z-50 w-52">
-                <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
-                  <span className={STUDIO_TOOLTIP_TITLE}>{t.replayGuide}</span>
-                  <span className={STUDIO_TOOLTIP_DESC}>
-                    {lang === 'zh'
-                      ? '随时重新开始分步互动新手引导。'
-                      : 'Restart the step-by-step interactive walkthrough anytime.'}
-                  </span>
-                </div>
+          {spotlightStage === 'free' && (() => {
+            const stepInfo = getGuidanceStepInfo(guidancePhase);
+            const isPaused = guidanceDismissed && guidancePhase !== 'done';
+            const isActiveNow = !guidanceDismissed && guidancePhase !== 'done';
+            const isCompleted = guidancePhase === 'done';
+
+            return (
+              <div className="relative group/toptool">
+                {isPaused ? (
+                  <div className="inline-flex items-center rounded-lg border border-[#FCD34D] bg-[#FFFBEB] overflow-hidden shadow-xs">
+                    <button
+                      type="button"
+                      onClick={handleResumeGuide}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-[#92400E] hover:bg-[#FEF3C7] transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B]"
+                    >
+                      <Play className="w-3 h-3 fill-current text-[#D97706]" aria-hidden="true" />
+                      <span>{lang === 'zh' ? '继续引导' : 'Resume Guide'}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-[#FDE68A]/80 text-[#92400E] font-mono text-[10px] font-bold tabular-nums leading-none">
+                        {stepInfo.step}/{stepInfo.total}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActiveTopMenu((prev) => (prev === 'guide' ? null : 'guide'))
+                      }
+                      aria-label={lang === 'zh' ? '新手引导选项' : 'Tutorial options'}
+                      aria-expanded={activeTopMenu === 'guide'}
+                      className="px-1.5 py-1.5 border-l border-[#FCD34D]/80 text-[#92400E] hover:bg-[#FEF3C7] transition-colors cursor-pointer"
+                    >
+                      <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveTopMenu((prev) => (prev === 'guide' ? null : 'guide'))
+                    }
+                    aria-expanded={activeTopMenu === 'guide'}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14244B] ${
+                      activeTopMenu === 'guide'
+                        ? 'bg-[#14244B] border-[#14244B] text-white'
+                        : isActiveNow
+                          ? 'bg-[#FFFBEB] border-[#FCD34D] text-[#92400E] hover:bg-[#FEF3C7]'
+                          : 'bg-white border-transparent text-[#475569] hover:text-[#14244B] hover:bg-[#F1F5F9]'
+                    }`}
+                  >
+                    <Compass
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        activeTopMenu === 'guide'
+                          ? 'text-[#FBC53D]'
+                          : isActiveNow
+                            ? 'text-[#D97706]'
+                            : 'text-[#4E9AE3]'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>{lang === 'zh' ? '新手引导' : 'Tutorial'}</span>
+                    {isActiveNow && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold tabular-nums leading-none ${
+                          activeTopMenu === 'guide'
+                            ? 'bg-white/15 text-[#FDE68A]'
+                            : 'bg-[#FDE68A]/80 text-[#92400E]'
+                        }`}
+                      >
+                        {stepInfo.step}/{stepInfo.total}
+                      </span>
+                    )}
+                    {isCompleted && guidanceCompleted && (
+                      <span
+                        className={`w-4 h-4 rounded-full inline-flex items-center justify-center ${
+                          activeTopMenu === 'guide'
+                            ? 'bg-[#10B981]/25 text-[#6EE7B7]'
+                            : 'bg-[#DCFCE7] text-[#15803D]'
+                        }`}
+                        aria-hidden="true"
+                      >
+                        <Check className="w-2.5 h-2.5" />
+                      </span>
+                    )}
+                    <ChevronDown className="w-3 h-3 opacity-70 shrink-0" aria-hidden="true" />
+                  </button>
+                )}
+
+                {activeTopMenu !== 'guide' && (
+                  <div className="pointer-events-none opacity-0 group-hover/toptool:opacity-100 transition-opacity duration-150 absolute top-full right-0 mt-2 z-50 w-56">
+                    <div className={`relative ${STUDIO_TOOLTIP_BOX}`}>
+                      <span className={STUDIO_TOOLTIP_TITLE}>
+                        {lang === 'zh' ? '新手引导' : 'Interactive Tutorial'}
+                      </span>
+                      <span className={STUDIO_TOOLTIP_DESC}>
+                        {isPaused
+                          ? lang === 'zh'
+                            ? `已暂停在第 ${stepInfo.step}/${stepInfo.total} 步，点击直接继续上次进度。`
+                            : `Paused at step ${stepInfo.step}/${stepInfo.total}. Click to pick up right where you left off.`
+                          : isActiveNow
+                            ? lang === 'zh'
+                              ? `当前进行到第 ${stepInfo.step}/${stepInfo.total} 步，可随时暂存进度或从头重来。`
+                              : `Currently on step ${stepInfo.step}/${stepInfo.total}. Pause anytime without losing progress.`
+                            : lang === 'zh'
+                              ? '随时打开或重新开始分步互动新手引导。'
+                              : 'Open or restart the step-by-step interactive tutorial anytime.'}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {activeTopMenu === 'guide' && (
+                  <div className="absolute right-0 top-full mt-1.5 w-56 bg-white rounded-xl border border-[#E2E8F0] shadow-[0_14px_34px_rgba(20,36,75,0.14)] p-1.5 z-50 space-y-0.5">
+                    <div className="px-2.5 py-1.5 border-b border-[#F1F5F9] mb-1">
+                      <div className="text-[11px] font-bold text-[#14244B]">
+                        {isCompleted
+                          ? lang === 'zh'
+                            ? '新手引导已完成'
+                            : 'Tutorial completed'
+                          : isPaused
+                            ? lang === 'zh'
+                              ? `已保存进度 · 第 ${stepInfo.step}/${stepInfo.total} 步`
+                              : `Progress saved · Step ${stepInfo.step}/${stepInfo.total}`
+                            : lang === 'zh'
+                              ? `正在引导 · 第 ${stepInfo.step}/${stepInfo.total} 步`
+                              : `In progress · Step ${stepInfo.step}/${stepInfo.total}`}
+                      </div>
+                      <div className="text-[10.5px] text-[#64748B] mt-0.5 leading-snug">
+                        {lang === 'zh'
+                          ? '鼠标悬停在各工具名称或图标上即可查看作用。'
+                          : 'Hover any tool name or icon to see what it does.'}
+                      </div>
+                    </div>
+
+                    {isPaused && (
+                      <button
+                        type="button"
+                        onClick={handleResumeGuide}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-semibold text-[#14244B] hover:bg-[#FFFBEB] text-left cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5 text-[#D97706] fill-current shrink-0" aria-hidden="true" />
+                        <span>
+                          {lang === 'zh'
+                            ? `继续上次进度 (第 ${stepInfo.step}/${stepInfo.total} 步)`
+                            : `Resume (Step ${stepInfo.step}/${stepInfo.total})`}
+                        </span>
+                      </button>
+                    )}
+
+                    {isActiveNow && (
+                      <button
+                        type="button"
+                        onClick={handlePauseGuide}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-semibold text-[#14244B] hover:bg-[#F8FAFC] text-left cursor-pointer"
+                      >
+                        <Pause className="w-3.5 h-3.5 text-[#475569] shrink-0" aria-hidden="true" />
+                        <span>
+                          {lang === 'zh'
+                            ? '暂时收起（保留进度）'
+                            : 'Pause (keep progress)'}
+                        </span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleRestartGuide}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-semibold text-[#475569] hover:text-[#14244B] hover:bg-[#F8FAFC] text-left cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        {isCompleted
+                          ? lang === 'zh'
+                            ? '重新开始引导'
+                            : 'Restart Tutorial'
+                          : lang === 'zh'
+                            ? '从第 1 步重新开始'
+                            : 'Restart from Step 1'}
+                      </span>
+                    </button>
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           <div className="relative group/toptool">
             <div
@@ -4320,33 +4672,20 @@ export function StudioWorkspace({
 
       {/* Main 3-Panel Studio Body */}
       <div className="relative flex-1 flex min-h-0 overflow-clip">
-        {/* Full-workspace spotlight dim overlay during Tool Card / focused walkthrough steps */}
-        {(guidancePhase === 'hero-unlocked' ||
-          guidancePhase === 'name-hero' ||
-          guidancePhase === 'assets-zone-tour' ||
-          guidancePhase === 'board-zone-tour' ||
-          guidancePhase === 'play-unlocked' ||
-          guidancePhase === 'object-unlocked' ||
-          guidancePhase === 'name-object') && (
+        {/* Full-workspace spotlight dim overlay during focused naming steps */}
+        {isGuidanceActive &&
+          (guidancePhase === 'name-hero' || guidancePhase === 'name-object') && (
           <div
             aria-hidden="true"
             className="absolute inset-0 z-[45] bg-[#0F172A]/48 backdrop-blur-[1px] transition-opacity duration-300"
           />
         )}
 
-        {/* Contextual Floating Guidance (Prompt Cards & Tool Spotlight Cards) */}
+        {/* Contextual Floating Tutorial (Pure Yellow-Cat Guidance; tool guides live in "?" buttons) */}
+        {isGuidanceActive && (
         <FloatingGuidance
           lang={lang}
           phase={guidancePhase}
-          focusedCardNodeId={
-            guidancePhase === 'action-unlocked'
-              ? guidedActionNodeId
-              : guidancePhase === 'challenge-unlocked'
-                ? guidedChallengeNodeId
-                : guidancePhase === 'outcome-unlocked'
-                  ? guidedOutcomeNodeId
-                  : null
-          }
           focusedEdgeId={guidedOutcomeEdgeId}
           heroAsset={
             guidedHeroAssetId
@@ -4401,62 +4740,30 @@ export function StudioWorkspace({
               ? (leftOpen ? leftWidth + 14 : 56) + 372 + 16
               : (leftOpen ? leftWidth + 18 : 60)
           }
-          assetsRightPx={leftOpen ? leftWidth : 44}
           playPanelWidthPx={rightOpen ? rightWidth : 44}
           onSelectHeroPreset={handleSelectGuidanceHero}
-          onAcknowledgeHeroCard={() => {
-            if (guidedHeroAssetId) {
-              setLeftOpen(true);
-              setSelectedAssetId(guidedHeroAssetId);
-            }
-            setGuidancePhase('name-hero');
-          }}
           onRenameHero={handleRenameGuidedHero}
           onFinishNamingHero={() => {
             setSelectedAssetId(null);
-            setLeftOpen(true);
-            setGuidancePhase('assets-zone-tour');
+            setGuidancePhase('ask-action');
           }}
-          onAcknowledgeAssetsZone={() => setGuidancePhase('ask-action')}
           onSelectHeroAction={handleSelectGuidanceAction}
-          onAcknowledgeActionCard={() => setGuidancePhase('board-zone-tour')}
-          onAcknowledgeBoardZone={() => {
-            setRightOpen(true);
-            setGuidancePhase('play-intro');
-          }}
           onStartPlayTry={() => {
             setRightOpen(true);
             setGuidedPlayActionCount(0);
             setGuidancePhase('play-try');
           }}
           onAcknowledgePlayCelebrate={() => {
-            setRightOpen(true);
-            setGuidancePhase('play-unlocked');
-          }}
-          onAcknowledgePlayZone={() => {
             setSelectedAssetId(null);
             setGuidancePhase('ask-object');
           }}
           onSelectObjectPreset={handleSelectGuidanceObject}
-          onAcknowledgeObjectCard={() => {
-            if (guidedObjectAssetId) {
-              setLeftOpen(true);
-              setSelectedAssetId(guidedObjectAssetId);
-            }
-            setGuidancePhase('name-object');
-          }}
           onRenameObject={handleRenameGuidedObject}
           onFinishNamingObject={() => {
             setSelectedAssetId(null);
             setGuidancePhase('ask-challenge');
           }}
           onSelectChallengeAction={handleSelectGuidanceChallenge}
-          onAcknowledgeChallengeCard={() => {
-            setGuidedPlayActionCount(0);
-            setStopPlayNonce((n) => n + 1);
-            setRightOpen(true);
-            setGuidancePhase('play-test-disconnected');
-          }}
           onAdvanceDisconnectedDiscover={() => setGuidancePhase('play-discover-disconnect')}
           onStartConnectActionChallenge={() => setGuidancePhase('connect-action-challenge')}
           onAutoConnectActionChallenge={() => {
@@ -4465,8 +4772,7 @@ export function StudioWorkspace({
             }
           }}
           onAdvanceConnectedUnlock={() => setGuidancePhase('play-connected-worked')}
-          onAcknowledgeConnectedWorked={() => setGuidancePhase('connect-unlocked')}
-          onAcknowledgeConnectTool={() => setGuidancePhase('ask-outcome-type')}
+          onAcknowledgeConnectedWorked={() => setGuidancePhase('ask-outcome-type')}
           onSelectOutcomeDimension={(dim) => {
             setGuidedOutcomeDimension(dim);
             if (dim === 'score') {
@@ -4477,12 +4783,7 @@ export function StudioWorkspace({
           }}
           onStartCreateScoreProperty={() => setGuidancePhase('create-score-property')}
           onSubmitScoreProperty={handleSubmitGuidedScoreProperty}
-          onAcknowledgePropertyTool={() => {
-            setStateManagerOpen(false);
-            setGuidancePhase('ask-outcome-detail');
-          }}
           onSubmitOutcomeDetail={handleSubmitGuidanceOutcome}
-          onAcknowledgeOutcomeCard={() => setGuidancePhase('connect-outcome')}
           onAutoConnectOutcome={() => {
             const srcId = guidedChallengeNodeId ?? guidedActionNodeId;
             if (srcId && guidedOutcomeNodeId) {
@@ -4542,24 +4843,29 @@ export function StudioWorkspace({
             const summary = formatConditionGroupSummary(group, scopedVariables, lang);
             handleUpdateEdgeCondition(targetEdge.id, summary, group, { scope: 'single' });
           }}
-          onAcknowledgeConditionTool={() => {
-            setRightOpen(true);
-            setGuidedOutcomeTriggerCount(0);
-            setGuidedPlayActionCount(0);
-            setStopPlayNonce((n) => n + 1);
-            setGuidancePhase('play-test-final');
-          }}
           onAdvanceLoopComplete={() => setGuidancePhase('loop-complete')}
+          onProceedToToolHelpTip={() => {
+            setLeftOpen(true);
+            setRightOpen(true);
+            setGuidancePhase('tool-help-tip');
+          }}
           onProceedToNorthStar={() => setGuidancePhase('game-feeling-north-star')}
           onSaveGameFeeling={(feeling) => {
             gameFeelingRef.current = feeling;
             setGameFeeling(feeling);
             setIsDirty(true);
+            setGuidanceCompleted(true);
+            setGuidanceDismissed(false);
             setGuidancePhase('done');
           }}
-          onCompleteStep={() => setGuidancePhase('done')}
-          onSkip={() => setGuidancePhase('done')}
+          onCompleteStep={() => {
+            setGuidanceCompleted(true);
+            setGuidanceDismissed(false);
+            setGuidancePhase('done');
+          }}
+          onSkip={handlePauseGuide}
         />
+        )}
 
         {/* LEFT + CENTER SPOTLIGHT ZONE */}
         <div
@@ -4579,14 +4885,9 @@ export function StudioWorkspace({
             unlockedCategories={unlockedCategories}
             selectedAssetId={selectedAssetId}
             aiNotice={aiNotice}
-            isSpotlighted={
-              guidancePhase === 'assets-zone-tour' ||
-              guidancePhase === 'hero-unlocked' ||
-              guidancePhase === 'object-unlocked'
-            }
-            highlightAddAsset={
-              guidancePhase === 'hero-unlocked' || guidancePhase === 'object-unlocked'
-            }
+            isSpotlighted={false}
+            highlightAddAsset={false}
+            highlightToolHelp={isGuidanceActive && guidancePhase === 'tool-help-tip'}
             pickingForStage={stageAssetPick === 'picking'}
             onAddStarter={key => {
               const item = createStarterAsset(key, lang);
@@ -4648,10 +4949,9 @@ export function StudioWorkspace({
                 playValues={playValues}
                 leftOffsetPx={leftOpen ? leftWidth + 14 : 56}
                 isSpotlighted={
-                  ((guidancePhase === 'hero-unlocked' || guidancePhase === 'name-hero') &&
-                    activeAsset.id === guidedHeroAssetId) ||
-                  ((guidancePhase === 'object-unlocked' || guidancePhase === 'name-object') &&
-                    activeAsset.id === guidedObjectAssetId)
+                  isGuidanceActive &&
+                  ((guidancePhase === 'name-hero' && activeAsset.id === guidedHeroAssetId) ||
+                    (guidancePhase === 'name-object' && activeAsset.id === guidedObjectAssetId))
                 }
                 onChangeTab={setAssetEditorTab}
                 onClose={() => { setStageAssetDraft(null); setSelectedAssetId(null); }}
@@ -4706,13 +5006,7 @@ export function StudioWorkspace({
           )}
 
           {/* ② Center Column: Design Board */}
-          <div
-            className={`relative flex-1 min-w-[280px] flex flex-col min-h-0 overflow-clip transition-shadow duration-300 ${
-              guidancePhase === 'board-zone-tour'
-                ? 'z-50 ring-2 ring-inset ring-[#38BDF8] shadow-[0_0_40px_rgba(56,189,248,0.28)]'
-                : ''
-            }`}
-          >
+          <div className="relative flex-1 min-w-[280px] flex flex-col min-h-0 overflow-clip transition-shadow duration-300">
             <DesignBoard
               lang={lang}
               nodes={nodes}
@@ -4737,20 +5031,19 @@ export function StudioWorkspace({
               activePlayEdgeId={activePlayEdgeId}
               activePlayEdgeIds={activePlayEdgeIds}
               guidanceHighlightButtons={
-                guidancePhase === 'action-unlocked' ||
-                guidancePhase === 'challenge-unlocked' ||
-                guidancePhase === 'outcome-unlocked'
-                  ? ['add-card']
-                  : guidancePhase === 'property-unlocked'
-                    ? ['directory']
-                    : guidancePhase === 'connect-action-challenge' ||
-                        guidancePhase === 'connect-outcome' ||
-                        guidancePhase === 'connect-unlocked'
-                      ? ['connect']
-                      : []
+                isGuidanceActive &&
+                (guidancePhase === 'connect-action-challenge' ||
+                  guidancePhase === 'connect-outcome')
+                  ? ['connect']
+                  : []
               }
+              highlightToolHelp={isGuidanceActive && guidancePhase === 'tool-help-tip'}
               gameFeeling={gameFeeling}
-              showNorthStar={guidancePhase === 'done' || Boolean(gameFeeling.trim())}
+              showNorthStar={
+                guidanceCompleted ||
+                guidancePhase === 'done' ||
+                Boolean(gameFeeling.trim())
+              }
               onChangeGameFeeling={(next) => {
                 gameFeelingRef.current = next;
                 setGameFeeling(next);
@@ -4860,8 +5153,15 @@ export function StudioWorkspace({
             onPlayModeChange={setStudioPlayMode}
             onLiveActionExecuted={handleLiveActionExecuted}
             onOutcomeExecuted={handleOutcomeExecuted}
-            guidanceSpotlight={guidancePhase === 'play-unlocked'}
-            disconnectedGuideActionId={guidancePhase === 'play-test-disconnected' || guidancePhase === 'play-discover-disconnect' ? guidedActionNodeId ?? undefined : undefined}
+            guidanceSpotlight={false}
+            highlightToolHelp={isGuidanceActive && guidancePhase === 'tool-help-tip'}
+            disconnectedGuideActionId={
+              isGuidanceActive &&
+              (guidancePhase === 'play-test-disconnected' ||
+                guidancePhase === 'play-discover-disconnect')
+                ? guidedActionNodeId ?? undefined
+                : undefined
+            }
             lang={lang}
             isOpen={rightOpen}
             width={rightWidth}

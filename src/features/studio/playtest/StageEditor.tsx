@@ -23,6 +23,7 @@ import { StagePlayProperties } from './StagePlayProperties';
 import { StagePlaySwitches } from './StagePlaySwitches';
 import { StageCutscene } from './StageCutscene';
 import { StagePlayChapters } from './StagePlayChapters';
+import { ToolHoverTitle } from '../guidance/ToolHelpButton';
 import './stageEditor.css';
 
 export interface StageEditorProps {
@@ -44,6 +45,7 @@ export interface StageEditorProps {
   playValueEdit?: { variableId?: string; value?: StateVariableValue };
   spotlightStage: SpotlightStage;
   guidanceSpotlight?: boolean;
+  highlightToolHelp?: boolean;
   disconnectedGuideActionId?: string;
   assets: AssetItem[];
   variables: ScopedStateVariable[];
@@ -1484,7 +1486,15 @@ export function StageEditor(props: StageEditorProps) {
       }}>
       {!props.isOpen && !full ? <button type="button" className="stage-icon" aria-label={l('Expand Play panel', '展开试玩栏')} onClick={props.onToggle}><PanelRightOpen size={16} /></button> : <>
         <header className="stage-header">
-          <div className="flex items-center gap-2 min-w-0"><h2>{t.title}</h2>
+          <div className="flex items-center gap-2 min-w-0">
+            <ToolHoverTitle
+              topic="play"
+              lang={props.lang}
+              highlight={props.highlightToolHelp}
+              preferredPlacement="left"
+            >
+              <h2>{t.title}</h2>
+            </ToolHoverTitle>
             <small>· {mode === 'play' ? t.liveLabel : mode === 'paused' ? l('Paused', '已暂停') : t.previewLabel}</small>
           </div>
           <div className="stage-row">
@@ -1612,7 +1622,14 @@ export function StageEditor(props: StageEditorProps) {
               changeHistory(key === 'y' || event.shiftKey ? 'redo' : 'undo');
             }}>
             <div className="stage-edit-heading">
-              <h2 className="stage-section-title">{l('Edit stage', '编辑舞台')}</h2>
+              <ToolHoverTitle
+                topic="edit-stage"
+                lang={props.lang}
+                highlight={props.highlightToolHelp}
+                preferredPlacement="left"
+              >
+                <h2 className="stage-section-title">{l('Edit stage', '编辑舞台')}</h2>
+              </ToolHoverTitle>
               <div className="stage-row" role="group" aria-label={l('Stage edit history', '舞台编辑历史')}>
                 <button type="button" className="stage-icon" disabled={!props.undoSceneId} onClick={() => changeHistory('undo')}
                   aria-label={l('Undo', '撤销')} title={l('Undo (Ctrl/⌘+Z)', '撤销（Ctrl/⌘+Z）')}

@@ -3,6 +3,7 @@ import type { VisualEffectType } from './asset-library/effects/visualEffectsMode
 import type { BoardComboFrame, BoardEdge, BoardNode } from './design-board/studioModel';
 import type { Scene } from './playtest/stageProject';
 import type { StateVariable } from './properties/stateModel';
+import type { GuidanceProgressState } from './guidance/FloatingGuidance';
 
 export interface ProjectData {
   version: 1;
@@ -19,6 +20,7 @@ export interface ProjectData {
   mediaAssets?: MediaAssetEntry[];
   unlockedVisualEffects?: VisualEffectType[];
   gameFeeling?: string;
+  guidanceProgress?: GuidanceProgressState;
 }
 
 export function emptyProject(name: string): ProjectData {

@@ -42,6 +42,7 @@ import {
   type AssetSubFolder,
 } from './assetLibraryModel';
 import { AssetThumbnail } from './AssetThumbnail';
+import { ToolHoverTitle } from '../guidance/ToolHelpButton';
 
 export interface AiPlacedNotice {
   assetId: string;
@@ -63,6 +64,7 @@ interface AssetsPanelProps {
   aiNotice: AiPlacedNotice | null;
   isSpotlighted?: boolean;
   highlightAddAsset?: boolean;
+  highlightToolHelp?: boolean;
   onToggle: () => void;
   onOpenAllAssets: () => void;
   onSelectAsset: (assetId: string) => void;
@@ -99,6 +101,7 @@ export function AssetsPanel({
   aiNotice,
   isSpotlighted = false,
   highlightAddAsset = false,
+  highlightToolHelp = false,
   onToggle,
   onOpenAllAssets,
   onSelectAsset,
@@ -434,9 +437,16 @@ export function AssetsPanel({
       </p>}
       {/* Top Header */}
       <div className="h-11 px-3.5 border-b border-[#F1F5F9] flex items-center justify-between gap-2 shrink-0">
-        <span className="font-display font-bold text-[15px] text-[#14244B] truncate">
-          {t.title}
-        </span>
+        <ToolHoverTitle
+          topic="assets"
+          lang={lang}
+          highlight={highlightToolHelp}
+          preferredPlacement="right"
+        >
+          <span className="font-display font-bold text-[15px] text-[#14244B] truncate">
+            {t.title}
+          </span>
+        </ToolHoverTitle>
         <div className="relative group shrink-0">
           <button
             type="button"

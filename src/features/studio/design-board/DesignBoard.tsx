@@ -107,6 +107,7 @@ import {
   formatOutcomeSpawningSummary,
 } from './outcomeBehaviorHelpers';
 import { formatFlowControlSummary } from './flowControlHelpers';
+import { ToolHoverTitle } from '../guidance/ToolHelpButton';
 
 interface DesignBoardProps {
   lang: Language;
@@ -129,6 +130,7 @@ interface DesignBoardProps {
   onToggleStageReset: (nodeId: string) => void;
   activePlayEdgeIds?: string[];
   guidanceHighlightButtons?: ('add-card' | 'connect' | 'directory')[];
+  highlightToolHelp?: boolean;
   gameFeeling?: string;
   showNorthStar?: boolean;
   onChangeGameFeeling?: (next: string) => void;
@@ -514,6 +516,7 @@ export function DesignBoard({
   onToggleStageReset,
   activePlayEdgeIds,
   guidanceHighlightButtons = [],
+  highlightToolHelp = false,
   gameFeeling = '',
   showNorthStar = false,
   onChangeGameFeeling,
@@ -4806,10 +4809,17 @@ export function DesignBoard({
             {/* Unified Directory Top Bar */}
             <div className="px-4 py-2.5 bg-[#F8FAFC] border-b border-[#E2E8F0] flex items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-3 min-w-0">
-                <span className="inline-flex items-center gap-1.5 font-display text-sm font-bold text-[#14244B] whitespace-nowrap">
-                  <ListOrdered className="w-4 h-4 text-[#475569] shrink-0" aria-hidden="true" />
-                  <span>{t.directoryBtn}</span>
-                </span>
+                <ToolHoverTitle
+                  topic="directory"
+                  lang={lang}
+                  highlight={highlightToolHelp}
+                  preferredPlacement="bottom"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-display text-sm font-bold text-[#14244B] whitespace-nowrap">
+                    <ListOrdered className="w-4 h-4 text-[#475569] shrink-0" aria-hidden="true" />
+                    <span>{t.directoryBtn}</span>
+                  </span>
+                </ToolHoverTitle>
 
                 <div className="inline-flex items-center p-0.5 bg-[#E2E8F0]/75 rounded-lg gap-0.5">
                   <button

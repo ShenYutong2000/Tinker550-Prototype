@@ -1001,16 +1001,19 @@ test('group restart waits for confirmation and restores only the group gameplay 
   assert.equal(run.restartGroup, undefined);
 });
 
-test('the teammate save adapter preserves timers, Flow Control, media and existing Canvas layers through export', () => {
+test('the save adapter preserves tutorial progress, timers, Flow Control, media and Canvas layers', () => {
   const scene = createScene('Wide map', 'Spawn');
   scene.background = { mode: 'free', color: '#abcdef', elements: [{ kind: 'color', id: 'paint', color: '#123456', x: 0, y: 0, width: 90, height: 100 }] };
   const team = { id: 'old', updatedAt: 1, name: 'Teammate', nodes: [node('finish', 'flow-control', { flowControl: { mode: 'end-game' } })], edges: [],
     assetItems: [], assetFolders: [], globalVariables: [{ id: 'clock', name: 'Clock', type: 'timer', initialValue: 20 }], mediaAssets: [{ id: 'image' }], gameFeeling: 'Curiosity' };
   const opened = toSavedProject(parseProject(JSON.stringify(team)));
-  const combined = parseProject(JSON.stringify(toProjectData({ ...opened, scenes: [scene] })));
+  assert.equal(opened.guidanceProgress, undefined);
+  const guidanceProgress = { phase: 'add-edge-condition', dismissed: true, completed: false, outcomeEdgeId: 'outcome-edge', scoreDelta: 3 };
+  const combined = parseProject(JSON.stringify(toProjectData({ ...opened, scenes: [scene], guidanceProgress })));
   assert.deepEqual(combined.nodes, team.nodes);
   assert.deepEqual(combined.variables, team.globalVariables);
   assert.deepEqual(combined.mediaAssets, team.mediaAssets);
   assert.equal(combined.gameFeeling, team.gameFeeling);
+  assert.deepEqual(toSavedProject(combined).guidanceProgress, guidanceProgress);
   assert.deepEqual(combined.scenes[0].background, scene.background);
 });

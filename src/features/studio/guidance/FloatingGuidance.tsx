@@ -14,7 +14,6 @@ import {
   Play,
   Sparkles,
   Trophy,
-  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -36,43 +35,145 @@ export type GuidanceOutcomeDetail =
 
 export type GuidancePhase =
   | 'ask-hero'
-  | 'hero-unlocked'
   | 'name-hero'
-  | 'assets-zone-tour'
   | 'ask-action'
-  | 'action-unlocked'
-  | 'board-zone-tour'
   | 'play-intro'
   | 'play-try'
   | 'play-celebrate'
-  | 'play-unlocked'
   | 'ask-object'
-  | 'object-unlocked'
   | 'name-object'
   | 'ask-challenge'
-  | 'challenge-unlocked'
   | 'play-test-disconnected'
   | 'play-discover-disconnect'
   | 'connect-action-challenge'
   | 'play-test-connected'
   | 'play-connected-worked'
-  | 'connect-unlocked'
   | 'ask-outcome-type'
   | 'explain-property-why'
   | 'create-score-property'
-  | 'property-unlocked'
   | 'ask-outcome-detail'
-  | 'outcome-unlocked'
   | 'connect-outcome'
   | 'edge-type-tip'
   | 'play-test-unconditional'
   | 'discover-need-condition'
   | 'add-edge-condition'
-  | 'condition-unlocked'
   | 'play-test-final'
   | 'loop-complete'
+  | 'tool-help-tip'
   | 'game-feeling-north-star'
   | 'done';
+
+export interface GuidanceProgressState {
+  phase: GuidancePhase;
+  dismissed?: boolean;
+  completed?: boolean;
+  heroAssetId?: string | null;
+  objectAssetId?: string | null;
+  actionChoice?: GuidanceActionChoice | null;
+  challengeChoice?: GuidanceChallengeChoice | null;
+  actionNodeId?: string | null;
+  challengeNodeId?: string | null;
+  outcomeNodeId?: string | null;
+  outcomeEdgeId?: string | null;
+  outcomeDimension?: GuidanceOutcomeDimension | null;
+  scoreInitial?: number;
+  scoreDelta?: number;
+}
+
+const VALID_GUIDANCE_PHASES: ReadonlySet<string> = new Set<GuidancePhase>([
+  'ask-hero',
+  'name-hero',
+  'ask-action',
+  'play-intro',
+  'play-try',
+  'play-celebrate',
+  'ask-object',
+  'name-object',
+  'ask-challenge',
+  'play-test-disconnected',
+  'play-discover-disconnect',
+  'connect-action-challenge',
+  'play-test-connected',
+  'play-connected-worked',
+  'ask-outcome-type',
+  'explain-property-why',
+  'create-score-property',
+  'ask-outcome-detail',
+  'connect-outcome',
+  'edge-type-tip',
+  'play-test-unconditional',
+  'discover-need-condition',
+  'add-edge-condition',
+  'play-test-final',
+  'loop-complete',
+  'tool-help-tip',
+  'game-feeling-north-star',
+  'done',
+]);
+
+const LEGACY_TOOL_PHASE_MAP: Record<string, GuidancePhase> = {
+  'hero-unlocked': 'name-hero',
+  'assets-zone-tour': 'ask-action',
+  'action-unlocked': 'play-intro',
+  'board-zone-tour': 'play-intro',
+  'play-unlocked': 'ask-object',
+  'object-unlocked': 'name-object',
+  'challenge-unlocked': 'play-test-disconnected',
+  'connect-unlocked': 'ask-outcome-type',
+  'property-unlocked': 'ask-outcome-detail',
+  'outcome-unlocked': 'connect-outcome',
+  'condition-unlocked': 'play-test-final',
+};
+
+export function normalizeGuidancePhase(raw?: string | null): GuidancePhase {
+  if (!raw) return 'ask-hero';
+  if (VALID_GUIDANCE_PHASES.has(raw)) return raw as GuidancePhase;
+  return LEGACY_TOOL_PHASE_MAP[raw] ?? 'ask-hero';
+}
+
+export function getGuidanceStepInfo(phase: GuidancePhase): { step: number; total: number } {
+  const total = 10;
+  switch (phase) {
+    case 'ask-hero':
+    case 'name-hero':
+      return { step: 1, total };
+    case 'ask-action':
+      return { step: 2, total };
+    case 'play-intro':
+    case 'play-try':
+    case 'play-celebrate':
+      return { step: 3, total };
+    case 'ask-object':
+    case 'name-object':
+      return { step: 4, total };
+    case 'ask-challenge':
+      return { step: 5, total };
+    case 'play-test-disconnected':
+    case 'play-discover-disconnect':
+      return { step: 6, total };
+    case 'connect-action-challenge':
+    case 'play-test-connected':
+    case 'play-connected-worked':
+      return { step: 7, total };
+    case 'ask-outcome-type':
+    case 'explain-property-why':
+    case 'create-score-property':
+    case 'ask-outcome-detail':
+    case 'connect-outcome':
+    case 'edge-type-tip':
+    case 'play-test-unconditional':
+    case 'discover-need-condition':
+    case 'add-edge-condition':
+    case 'play-test-final':
+    case 'loop-complete':
+      return { step: 8, total };
+    case 'tool-help-tip':
+      return { step: 9, total };
+    case 'game-feeling-north-star':
+    case 'done':
+      return { step: 10, total };
+  }
+}
 
 export interface InferredGuidanceEvent {
   eventId: 'hits' | 'touches';
@@ -195,7 +296,6 @@ function formatKeyForGuidance(rawKey: string, isZh: boolean): string {
 interface FloatingGuidanceProps {
   lang: Language;
   phase: GuidancePhase;
-  focusedCardNodeId: string | null;
   focusedEdgeId: string | null;
   heroAsset: AssetItem | null;
   objectAsset: AssetItem | null;
@@ -213,44 +313,33 @@ interface FloatingGuidanceProps {
   playActionCount: number;
   playTargetCount: number;
   cardAnchorLeftPx: number;
-  assetsRightPx: number;
   playPanelWidthPx: number;
   onSelectHeroPreset: (presetId: GuidanceHeroPresetId) => void;
-  onAcknowledgeHeroCard: () => void;
   onRenameHero: (nextName: string) => void;
   onFinishNamingHero: () => void;
-  onAcknowledgeAssetsZone: () => void;
   onSelectHeroAction: (action: GuidanceActionChoice) => void;
-  onAcknowledgeActionCard: () => void;
-  onAcknowledgeBoardZone: () => void;
   onStartPlayTry: () => void;
   onAcknowledgePlayCelebrate: () => void;
-  onAcknowledgePlayZone: () => void;
   onSelectObjectPreset: (presetId: GuidanceObjectPresetId) => void;
-  onAcknowledgeObjectCard: () => void;
   onRenameObject: (nextName: string) => void;
   onFinishNamingObject: () => void;
   onSelectChallengeAction: (choice: GuidanceChallengeChoice) => void;
-  onAcknowledgeChallengeCard: () => void;
   onAdvanceDisconnectedDiscover: () => void;
   onStartConnectActionChallenge: () => void;
   onAutoConnectActionChallenge: () => void;
   onAdvanceConnectedUnlock: () => void;
   onAcknowledgeConnectedWorked: () => void;
-  onAcknowledgeConnectTool: () => void;
   onSelectOutcomeDimension: (dim: GuidanceOutcomeDimension) => void;
   onStartCreateScoreProperty: () => void;
   onSubmitScoreProperty: (initialValue: number) => void;
-  onAcknowledgePropertyTool: () => void;
   onSubmitOutcomeDetail: (detail: GuidanceOutcomeDetail) => void;
-  onAcknowledgeOutcomeCard: () => void;
   onAutoConnectOutcome: () => void;
   onAcknowledgeEdgeTypeTip: () => void;
   onAdvanceDiscoverCondition: () => void;
   onStartAddEdgeCondition: () => void;
   onAutoAddEdgeCondition: () => void;
-  onAcknowledgeConditionTool: () => void;
   onAdvanceLoopComplete: () => void;
+  onProceedToToolHelpTip: () => void;
   onProceedToNorthStar: () => void;
   onSaveGameFeeling: (feeling: string) => void;
   onCompleteStep: () => void;
@@ -491,7 +580,6 @@ function CardAnchoredToolShell({
 export function FloatingGuidance({
   lang,
   phase,
-  focusedCardNodeId,
   focusedEdgeId,
   heroAsset,
   objectAsset,
@@ -509,44 +597,33 @@ export function FloatingGuidance({
   playActionCount,
   playTargetCount,
   cardAnchorLeftPx,
-  assetsRightPx,
   playPanelWidthPx,
   onSelectHeroPreset,
-  onAcknowledgeHeroCard,
   onRenameHero,
   onFinishNamingHero,
-  onAcknowledgeAssetsZone,
   onSelectHeroAction,
-  onAcknowledgeActionCard,
-  onAcknowledgeBoardZone,
   onStartPlayTry,
   onAcknowledgePlayCelebrate,
-  onAcknowledgePlayZone,
   onSelectObjectPreset,
-  onAcknowledgeObjectCard,
   onRenameObject,
   onFinishNamingObject,
   onSelectChallengeAction,
-  onAcknowledgeChallengeCard,
   onAdvanceDisconnectedDiscover,
   onStartConnectActionChallenge,
   onAutoConnectActionChallenge,
   onAdvanceConnectedUnlock,
   onAcknowledgeConnectedWorked,
-  onAcknowledgeConnectTool,
   onSelectOutcomeDimension,
   onStartCreateScoreProperty,
   onSubmitScoreProperty,
-  onAcknowledgePropertyTool,
   onSubmitOutcomeDetail,
-  onAcknowledgeOutcomeCard,
   onAutoConnectOutcome,
   onAcknowledgeEdgeTypeTip,
   onAdvanceDiscoverCondition,
   onStartAddEdgeCondition,
   onAutoAddEdgeCondition,
-  onAcknowledgeConditionTool,
   onAdvanceLoopComplete,
+  onProceedToToolHelpTip,
   onProceedToNorthStar,
   onSaveGameFeeling,
   onCompleteStep,
@@ -654,72 +731,6 @@ export function FloatingGuidance({
   }
 
   // =========================================================================
-  // 工具卡 · Step 1B: Explain unlocked Character Card
-  // =========================================================================
-  if (phase === 'hero-unlocked') {
-    return (
-      <div
-        style={{ left: `min(${cardAnchorLeftPx}px, calc(100% - 336px))` }}
-        className="pointer-events-none absolute top-14 z-[55] w-[320px] max-w-[calc(100%-32px)]"
-      >
-        <div
-          role="dialog"
-          aria-label={isZh ? 'Character 卡片说明' : 'Character Card Guide'}
-          onPointerDown={(e) => e.stopPropagation()}
-          className="relative pointer-events-auto bg-[#0F172A] text-white rounded-2xl border border-[#38BDF8]/65 shadow-[0_24px_60px_rgba(15,23,42,0.52)] ring-2 ring-[#38BDF8]/30 p-4 space-y-3"
-        >
-          <span
-            aria-hidden="true"
-            className="absolute top-6 -left-2 w-4 h-4 bg-[#0F172A] border-l border-b border-[#38BDF8]/65 rotate-45"
-          />
-
-          <div className="relative flex items-start justify-between gap-2.5">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-[#38BDF8]/18 border border-[#38BDF8]/40 text-[#38BDF8] flex items-center justify-center shrink-0">
-                <Wrench className="w-4 h-4" aria-hidden="true" />
-              </div>
-              <h3 className="font-display text-sm font-bold text-white leading-snug pt-0.5">
-                {isZh ? '恭喜你解锁了 Character 卡片！' : 'You unlocked the Character card!'}
-              </h3>
-            </div>
-            <button
-              type="button"
-              onClick={onSkip}
-              aria-label={isZh ? '关闭引导' : 'Close guide'}
-              className="w-6 h-6 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          </div>
-
-          <p className="relative text-[12px] text-[#CBD5E1] leading-relaxed">
-            {isZh
-              ? '这张 Character 卡片用来管理你的主人公：你可以在这里更换或生成它的外观图片、添加不同状态（比如开心、受伤）、配置音效，还可以为它添加属性，并在画板上随时使用。'
-              : 'This Character card manages your hero — here you can change or generate its look, add states (like happy or hurt), attach sound effects, and add properties to use on the board.'}
-          </p>
-
-          <div className="relative rounded-xl bg-[#38BDF8]/12 border border-[#38BDF8]/35 px-3 py-2 text-[11px] text-[#BAE6FD] leading-relaxed">
-            {isZh
-              ? '入口提示：以后想新增角色，点击左侧 My Game Assets 顶部高亮的「新建素材」图标即可创建。'
-              : 'Where to create more: Click the glowing Create Asset icon at the top of My Game Assets on the left anytime.'}
-          </div>
-
-          <div className="relative flex items-center justify-end pt-1">
-            <button
-              type="button"
-              onClick={onAcknowledgeHeroCard}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0F172A] text-xs font-bold transition-colors cursor-pointer"
-            >
-              <span>{isZh ? '知道了' : 'Got it'}</span>
-              <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // =========================================================================
   // 引导卡 · Step 1C: Name the hero
   // =========================================================================
   if (phase === 'name-hero') {
@@ -801,66 +812,6 @@ export function FloatingGuidance({
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#14244B] hover:bg-[#1E3468] text-white text-xs font-semibold transition-colors cursor-pointer"
             >
               <span>{isZh ? '下一步' : 'Next'}</span>
-              <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // =========================================================================
-  // 工具卡 · Between Step 1 & Step 2: Spotlight ENTIRE My Game Assets Zone
-  // =========================================================================
-  if (phase === 'assets-zone-tour') {
-    return (
-      <div
-        style={{ left: `min(${assetsRightPx + 14}px, calc(100% - 346px))` }}
-        className="pointer-events-none absolute top-16 z-[55] w-[332px] max-w-[calc(100%-32px)]"
-      >
-        <div
-          role="dialog"
-          aria-label={isZh ? 'My Game Assets 区域说明' : 'My Game Assets Guide'}
-          onPointerDown={(e) => e.stopPropagation()}
-          className="relative pointer-events-auto bg-[#0F172A] text-white rounded-2xl border border-[#38BDF8]/65 shadow-[0_24px_60px_rgba(15,23,42,0.52)] ring-2 ring-[#38BDF8]/30 p-4 space-y-3"
-        >
-          <span
-            aria-hidden="true"
-            className="absolute top-6 -left-2 w-4 h-4 bg-[#0F172A] border-l border-b border-[#38BDF8]/65 rotate-45"
-          />
-
-          <div className="relative flex items-start justify-between gap-2.5">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-[#38BDF8]/18 border border-[#38BDF8]/40 text-[#38BDF8] flex items-center justify-center shrink-0">
-                <Wrench className="w-4 h-4" aria-hidden="true" />
-              </div>
-              <h3 className="font-display text-sm font-bold text-white leading-snug pt-0.5">
-                {isZh ? '认识一下 My Game Assets 区域' : 'Meet Your Game Assets Library'}
-              </h3>
-            </div>
-            <button
-              type="button"
-              onClick={onSkip}
-              aria-label={isZh ? '关闭引导' : 'Close guide'}
-              className="w-6 h-6 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          </div>
-
-          <p className="relative text-[12px] text-[#CBD5E1] leading-relaxed">
-            {isZh
-              ? '左侧的 My Game Assets 是你游戏的「素材仓库」。除了刚才的 Character（角色）卡片之外，你以后还可以在这里定义 Objects（道具与障碍）、Backgrounds（场景背景）、Game UI（界面面板、文字与指示器）和 Effects（特效）——后面我们会一一了解！'
-              : 'My Game Assets on the left is your game’s asset warehouse. Besides Characters, you can also create Objects (props & obstacles), Backgrounds (scenes), Game UI (panels, text & indicators), and Effects here — we’ll explore them one by one!'}
-          </p>
-
-          <div className="relative flex items-center justify-end pt-1">
-            <button
-              type="button"
-              onClick={onAcknowledgeAssetsZone}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0F172A] text-xs font-bold transition-colors cursor-pointer"
-            >
-              <span>{isZh ? '知道了，继续' : 'Got it, next'}</span>
               <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             </button>
           </div>
@@ -956,117 +907,6 @@ export function FloatingGuidance({
                 </div>
               )}
             </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // =========================================================================
-  // 工具卡 · Step 2B: Explain unlocked Action Card (anchored right beside the Action card!)
-  // =========================================================================
-  if (phase === 'action-unlocked') {
-    return (
-      <CardAnchoredToolShell
-        targetNodeId={focusedCardNodeId}
-        width={356}
-        ariaLabel={isZh ? 'Action 卡片说明' : 'Action Card Guide'}
-      >
-        <div className="relative flex items-start justify-between gap-2.5">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-xl bg-[#38BDF8]/18 border border-[#38BDF8]/40 text-[#38BDF8] flex items-center justify-center shrink-0">
-              <Wrench className="w-4 h-4" aria-hidden="true" />
-            </div>
-            <h3 className="font-display text-sm font-bold text-white leading-snug pt-0.5">
-              {isZh ? '恭喜你解锁了 Action 卡片！' : 'You unlocked the Action card!'}
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onSkip}
-            aria-label={isZh ? '关闭引导' : 'Close guide'}
-            className="w-6 h-6 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-        </div>
-
-        <p className="relative text-[12px] text-[#CBD5E1] leading-relaxed">
-          {isZh
-            ? 'Action 卡片用来定义玩家在游戏里怎么操作——你可以让角色执行跳跃、移动或发射等动作，也可以用来点击物体或选择对话选项，并通过连线触发接下来的结果。'
-            : 'The Action card defines what the player can do — from making your character jump, move, or fire, to interacting with objects or picking dialogue choices and triggering what happens next.'}
-        </p>
-
-        <div className="relative rounded-xl bg-[#38BDF8]/12 border border-[#38BDF8]/35 px-3 py-2 text-[11px] text-[#BAE6FD] leading-relaxed">
-          {isZh
-            ? '入口提示：留意画板上方闪烁的「+」按钮！以后想再添加 Action 等卡片，点开它即可选择生成。'
-            : 'Where it comes from: See the glowing "+" button in the top toolbar above? Click it anytime to add new Action cards and more!'}
-        </div>
-
-        <div className="relative flex items-center justify-end pt-1">
-          <button
-            type="button"
-            onClick={onAcknowledgeActionCard}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0F172A] text-xs font-bold transition-colors cursor-pointer"
-          >
-            <span>{isZh ? '知道了' : 'Got it'}</span>
-            <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          </button>
-        </div>
-      </CardAnchoredToolShell>
-    );
-  }
-
-  // =========================================================================
-  // 工具卡 · Between Step 2 & Step 3: Spotlight ENTIRE Design Board Zone
-  // =========================================================================
-  if (phase === 'board-zone-tour') {
-    return (
-      <div className="pointer-events-none absolute top-16 right-4 z-[55] w-[336px] max-w-[calc(100%-32px)]">
-        <div
-          role="dialog"
-          aria-label={isZh ? 'Design Board 区域说明' : 'Design Board Guide'}
-          onPointerDown={(e) => e.stopPropagation()}
-          className="relative pointer-events-auto bg-[#0F172A] text-white rounded-2xl border border-[#38BDF8]/65 shadow-[0_24px_60px_rgba(15,23,42,0.52)] ring-2 ring-[#38BDF8]/30 p-4 space-y-3"
-        >
-          <span
-            aria-hidden="true"
-            className="absolute top-6 -left-2 w-4 h-4 bg-[#0F172A] border-l border-b border-[#38BDF8]/65 rotate-45"
-          />
-          <div className="relative flex items-start justify-between gap-2.5">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-[#38BDF8]/18 border border-[#38BDF8]/40 text-[#38BDF8] flex items-center justify-center shrink-0">
-                <Wrench className="w-4 h-4" aria-hidden="true" />
-              </div>
-              <h3 className="font-display text-sm font-bold text-white leading-snug pt-0.5">
-                {isZh ? '认识一下 Design Board 设计画板' : 'Meet Your Design Board'}
-              </h3>
-            </div>
-            <button
-              type="button"
-              onClick={onSkip}
-              aria-label={isZh ? '关闭引导' : 'Close guide'}
-              className="w-6 h-6 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          </div>
-
-          <p className="relative text-[12px] text-[#CBD5E1] leading-relaxed">
-            {isZh
-              ? '中间的 Design Board 是你编排游戏玩法的「逻辑蓝图」。除了 Action 卡片之外，你还可以添加旁白与对话（Narration / Dialogue）、挑战障碍（Challenge）、触发结果（Outcome）、容器分组（Group）和流程控制（Flow Control），并用连线串联成完整游戏——敬请期待了解更多！'
-              : 'The Design Board in the center is your game’s logic blueprint. Besides Action cards, you can also add Narration & Dialogue, Challenges (obstacles & goals), Outcomes (rewards & changes), Groups, and Flow Control, then wire them together — stay tuned to learn more!'}
-          </p>
-
-          <div className="relative flex items-center justify-end pt-1">
-            <button
-              type="button"
-              onClick={onAcknowledgeBoardZone}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0F172A] text-xs font-bold transition-colors cursor-pointer"
-            >
-              <span>{isZh ? '知道了，去试玩区' : 'Got it, check Play'}</span>
-              <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            </button>
           </div>
         </div>
       </div>
@@ -1348,66 +1188,6 @@ export function FloatingGuidance({
   }
 
   // =========================================================================
-  // 工具卡 · Step 3D: Spotlight ENTIRE Play Area
-  // =========================================================================
-  if (phase === 'play-unlocked') {
-    return (
-      <div
-        style={{ right: `min(${playPanelWidthPx + 16}px, calc(100% - 348px))` }}
-        className="pointer-events-none absolute top-14 z-[55] w-[332px] max-w-[calc(100%-32px)]"
-      >
-        <div
-          role="dialog"
-          aria-label={isZh ? 'Play 试玩区说明' : 'Play Area Guide'}
-          onPointerDown={(e) => e.stopPropagation()}
-          className="relative pointer-events-auto bg-[#0F172A] text-white rounded-2xl border border-[#38BDF8]/65 shadow-[0_24px_60px_rgba(15,23,42,0.52)] ring-2 ring-[#38BDF8]/30 p-4 space-y-3"
-        >
-          <span
-            aria-hidden="true"
-            className="absolute top-6 -right-2 w-4 h-4 bg-[#0F172A] border-r border-t border-[#38BDF8]/65 rotate-45"
-          />
-
-          <div className="relative flex items-start justify-between gap-2.5">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-[#38BDF8]/18 border border-[#38BDF8]/40 text-[#38BDF8] flex items-center justify-center shrink-0">
-                <Wrench className="w-4 h-4" aria-hidden="true" />
-              </div>
-              <h3 className="font-display text-sm font-bold text-white leading-snug pt-0.5">
-                {isZh ? '恭喜你解锁了 Play 试玩区！' : 'You unlocked the Play area!'}
-              </h3>
-            </div>
-            <button
-              type="button"
-              onClick={onSkip}
-              aria-label={isZh ? '关闭引导' : 'Close guide'}
-              className="w-6 h-6 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          </div>
-
-          <p className="relative text-[12px] text-[#CBD5E1] leading-relaxed">
-            {isZh
-              ? '右侧的 Play 试玩区用来实时预览并测试你的游戏——点击 Play 即可按画板里的卡片和连线完整试玩，随时暂停查看数值与状态变化，改完画板立刻再测！'
-              : 'The Play area on the right previews and tests your game live — hit Play to run your cards and connections, pause anytime to inspect live properties, and iterate right away!'}
-          </p>
-
-          <div className="relative flex items-center justify-end pt-1">
-            <button
-              type="button"
-              onClick={onAcknowledgePlayZone}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0F172A] text-xs font-bold transition-colors cursor-pointer"
-            >
-              <span>{isZh ? '知道了，继续' : 'Got it, next'}</span>
-              <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // =========================================================================
   // 引导卡 · Step 4A: Pick an Object
   // =========================================================================
   if (phase === 'ask-object') {
@@ -1483,72 +1263,6 @@ export function FloatingGuidance({
                 </option>
               ))}
             </select>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // =========================================================================
-  // 工具卡 · Step 4B: Explain unlocked Object Card
-  // =========================================================================
-  if (phase === 'object-unlocked') {
-    return (
-      <div
-        style={{ left: `min(${cardAnchorLeftPx}px, calc(100% - 336px))` }}
-        className="pointer-events-none absolute top-14 z-[55] w-[320px] max-w-[calc(100%-32px)]"
-      >
-        <div
-          role="dialog"
-          aria-label={isZh ? 'Object 卡片说明' : 'Object Card Guide'}
-          onPointerDown={(e) => e.stopPropagation()}
-          className="relative pointer-events-auto bg-[#0F172A] text-white rounded-2xl border border-[#38BDF8]/65 shadow-[0_24px_60px_rgba(15,23,42,0.52)] ring-2 ring-[#38BDF8]/30 p-4 space-y-3"
-        >
-          <span
-            aria-hidden="true"
-            className="absolute top-6 -left-2 w-4 h-4 bg-[#0F172A] border-l border-b border-[#38BDF8]/65 rotate-45"
-          />
-
-          <div className="relative flex items-start justify-between gap-2.5">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-[#38BDF8]/18 border border-[#38BDF8]/40 text-[#38BDF8] flex items-center justify-center shrink-0">
-                <Wrench className="w-4 h-4" aria-hidden="true" />
-              </div>
-              <h3 className="font-display text-sm font-bold text-white leading-snug pt-0.5">
-                {isZh ? '恭喜你解锁了 Object 卡片！' : 'You unlocked the Object card!'}
-              </h3>
-            </div>
-            <button
-              type="button"
-              onClick={onSkip}
-              aria-label={isZh ? '关闭引导' : 'Close guide'}
-              className="w-6 h-6 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          </div>
-
-          <p className="relative text-[12px] text-[#CBD5E1] leading-relaxed">
-            {isZh
-              ? 'Object 用来定义游戏世界里所有可交互的物品——不管是障碍物、收集品、道具还是目标。你可以在这里通过 AI Generate 切换外观风格、添加不同状态、配置音效与属性。'
-              : 'Objects represent anything in your world that players interact with — obstacles, collectibles, props, or targets. Style its look with AI Generate, add states, and attach sounds or properties here.'}
-          </p>
-
-          <div className="relative rounded-xl bg-[#38BDF8]/12 border border-[#38BDF8]/35 px-3 py-2 text-[11px] text-[#BAE6FD] leading-relaxed">
-            {isZh
-              ? '入口提示：以后想新增更多物品，点击左侧 My Game Assets 顶部高亮的「新建素材」图标并选择 Objects 即可创建。'
-              : 'Where to create more: Click the glowing Create Asset icon at the top of My Game Assets on the left to add new Objects anytime.'}
-          </div>
-
-          <div className="relative flex items-center justify-end pt-1">
-            <button
-              type="button"
-              onClick={onAcknowledgeObjectCard}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0F172A] text-xs font-bold transition-colors cursor-pointer"
-            >
-              <span>{isZh ? '知道了' : 'Got it'}</span>
-              <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            </button>
           </div>
         </div>
       </div>
@@ -1740,61 +1454,6 @@ export function FloatingGuidance({
           </div>
         </div>
       </div>
-    );
-  }
-
-  // =========================================================================
-  // 工具卡 · Step 5B: Explain unlocked Challenge Card (anchored right beside the Challenge card!)
-  // =========================================================================
-  if (phase === 'challenge-unlocked') {
-    return (
-      <CardAnchoredToolShell
-        targetNodeId={focusedCardNodeId}
-        width={356}
-        ariaLabel={isZh ? 'Challenge 卡片说明' : 'Challenge Card Guide'}
-      >
-        <div className="relative flex items-start justify-between gap-2.5">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-xl bg-[#38BDF8]/18 border border-[#38BDF8]/40 text-[#38BDF8] flex items-center justify-center shrink-0">
-              <Wrench className="w-4 h-4" aria-hidden="true" />
-            </div>
-            <h3 className="font-display text-sm font-bold text-white leading-snug pt-0.5">
-              {isZh ? '恭喜你解锁了 Challenge 卡片！' : 'You unlocked the Challenge card!'}
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onSkip}
-            aria-label={isZh ? '关闭引导' : 'Close guide'}
-            className="w-6 h-6 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-        </div>
-
-        <p className="relative text-[12px] text-[#CBD5E1] leading-relaxed">
-          {isZh
-            ? 'Challenge 卡片用来定义游戏里的挑战、障碍或任务目标——你可以控制物体怎么移动、弹跳、掉落或定时出现，让舞台充满变化。'
-            : 'The Challenge card defines obstacles, moving hazards, collectibles, or tasks in your game — controlling how objects move, bounce, fall, and spawn on stage.'}
-        </p>
-
-        <div className="relative rounded-xl bg-[#38BDF8]/12 border border-[#38BDF8]/35 px-3 py-2 text-[11px] text-[#BAE6FD] leading-relaxed">
-          {isZh
-            ? '入口提示：留意画板上方闪烁的「+」按钮，以后想添加更多 Challenge 卡片都可以从那里创建。'
-            : 'Where it comes from: Just like Action cards, click the glowing "+" button in the top toolbar above to create more Challenge cards anytime.'}
-        </div>
-
-        <div className="relative flex items-center justify-end pt-1">
-          <button
-            type="button"
-            onClick={onAcknowledgeChallengeCard}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0F172A] text-xs font-bold transition-colors cursor-pointer"
-          >
-            <span>{isZh ? '知道了，去试玩' : 'Got it, play test'}</span>
-            <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          </button>
-        </div>
-      </CardAnchoredToolShell>
     );
   }
 
@@ -2261,57 +1920,6 @@ export function FloatingGuidance({
   }
 
   // =========================================================================
-  // 工具卡 · Step 7C: Unlock Connect Tool (Anchored directly under Connect button!)
-  // =========================================================================
-  if (phase === 'connect-unlocked') {
-    return (
-      <CardAnchoredToolShell
-        targetSelector='[data-guidance-anchor="connect-btn"]'
-        tone="tool"
-        showTargetRing={false}
-        width={384}
-        ariaLabel={isZh ? 'Connect 连线工具说明' : 'Connect Tool Guide'}
-      >
-        <div className="relative flex items-start justify-between gap-2.5">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-xl bg-[#38BDF8]/18 border border-[#38BDF8]/40 text-[#38BDF8] flex items-center justify-center shrink-0">
-              <GitCommitHorizontal className="w-4 h-4" aria-hidden="true" />
-            </div>
-            <h3 className="font-display text-sm font-bold text-white leading-snug pt-0.5">
-              {isZh ? '恭喜你解锁了 Connect 连线工具！' : 'You unlocked the Connect tool!'}
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onSkip}
-            aria-label={isZh ? '关闭引导' : 'Close guide'}
-            className="w-6 h-6 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-        </div>
-
-        <p className="relative text-[12px] text-[#CBD5E1] leading-relaxed">
-          {isZh
-            ? '刚才连接 Action 和 Challenge 的是一条「虚线关联」，代表“作用关系”——只有建立关联，游戏才知道玩家的动作作用于当前挑战，角色和物体才会真正产生互动！马上我们还会用到「实线箭头」来触发结果推进。'
-            : 'That dashed line between Action and Challenge is an Association link — it tells the game which Actions act on a Challenge so your character and object truly interact! Next, we’ll also use solid Flow arrows to trigger outcomes.'}
-        </p>
-
-        <div className="relative flex items-center justify-end pt-1">
-          <button
-            type="button"
-            onClick={onAcknowledgeConnectTool}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0F172A] text-xs font-bold transition-colors cursor-pointer"
-          >
-            <span>{isZh ? '知道了，继续' : 'Got it, next'}</span>
-            <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          </button>
-        </div>
-      </CardAnchoredToolShell>
-    );
-  }
-
-  // =========================================================================
   // 引导卡 · Step 8A: Choose Outcome dimension (Action + Purpose!)
   // =========================================================================
   if (phase === 'ask-outcome-type') {
@@ -2596,63 +2204,6 @@ export function FloatingGuidance({
   }
 
   // =========================================================================
-  // 工具卡 · Step 8A-3 (Score branch): Anchored right below the new Score row!
-  // =========================================================================
-  if (phase === 'property-unlocked') {
-    return (
-      <CardAnchoredToolShell
-        targetSelector='[data-guidance-anchor="score-property-row"]'
-        tone="tool"
-        showTargetRing={true}
-        width={384}
-        ariaLabel={isZh ? 'Property 属性说明' : 'Property Guide'}
-      >
-        <div className="relative flex items-start justify-between gap-2.5">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-xl bg-[#38BDF8]/18 border border-[#38BDF8]/40 text-[#38BDF8] flex items-center justify-center shrink-0">
-              <Wrench className="w-4 h-4" aria-hidden="true" />
-            </div>
-            <h3 className="font-display text-sm font-bold text-white leading-snug pt-0.5">
-              {isZh ? '恭喜你解锁了 Property（属性）！' : 'You unlocked Properties!'}
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onSkip}
-            aria-label={isZh ? '关闭引导' : 'Close guide'}
-            className="w-6 h-6 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-        </div>
-
-        <p className="relative text-[12px] text-[#CBD5E1] leading-relaxed">
-          {isZh
-            ? `上面这条就是刚为你生成的「Score（初始值 ${guidedScoreInitial}）」！Property 用来储存游戏里会动态变化的数据（比如分数、生命值、倒计时或开关），让你的游戏卡片都能随时读取和修改它。`
-            : `Look right above — your new "Score (starts at ${guidedScoreInitial})" property is live! Properties store changing game data like Score, HP, timers, or switches so any card in your game can read or update them.`}
-        </p>
-
-        <div className="relative rounded-xl bg-[#38BDF8]/12 border border-[#38BDF8]/35 px-3 py-2 text-[11px] text-[#BAE6FD] leading-relaxed">
-          {isZh
-            ? '入口提示：以后随时点击画板顶部最右侧高亮的「目录 / 属性」图标，就能查看、编辑或新建更多属性！'
-            : 'Where to find it: Click the glowing Directory / Properties icon on the right of the top toolbar anytime to view, edit, or add more Properties!'}
-        </div>
-
-        <div className="relative flex items-center justify-end pt-1">
-          <button
-            type="button"
-            onClick={onAcknowledgePropertyTool}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0F172A] text-xs font-bold transition-colors cursor-pointer"
-          >
-            <span>{isZh ? '知道了，设置分数变化' : 'Got it, set score rule'}</span>
-            <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          </button>
-        </div>
-      </CardAnchoredToolShell>
-    );
-  }
-
-  // =========================================================================
   // 引导卡 · Step 8B: Event-Inferred Outcome Detail Question
   // =========================================================================
   if (phase === 'ask-outcome-detail') {
@@ -2744,61 +2295,6 @@ export function FloatingGuidance({
           </div>
         </div>
       </div>
-    );
-  }
-
-  // =========================================================================
-  // 工具卡 · Step 8C: Unlock Outcome Card (anchored right beside the Outcome card!)
-  // =========================================================================
-  if (phase === 'outcome-unlocked') {
-    return (
-      <CardAnchoredToolShell
-        targetNodeId={focusedCardNodeId}
-        width={356}
-        ariaLabel={isZh ? 'Outcome 卡片说明' : 'Outcome Card Guide'}
-      >
-        <div className="relative flex items-start justify-between gap-2.5">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-xl bg-[#38BDF8]/18 border border-[#38BDF8]/40 text-[#38BDF8] flex items-center justify-center shrink-0">
-              <Wrench className="w-4 h-4" aria-hidden="true" />
-            </div>
-            <h3 className="font-display text-sm font-bold text-white leading-snug pt-0.5">
-              {isZh ? '恭喜你解锁了 Outcome 卡片！' : 'You unlocked the Outcome card!'}
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onSkip}
-            aria-label={isZh ? '关闭引导' : 'Close guide'}
-            className="w-6 h-6 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-        </div>
-
-        <p className="relative text-[12px] text-[#CBD5E1] leading-relaxed">
-          {isZh
-            ? 'Outcome 卡片用来定义互动后游戏里发生的真实结果——无论是更新 Score 等属性、改变物体外观特效、调整运动速度，还是展示新的界面提示，都靠它来驱动！'
-            : 'The Outcome card defines what actually changes after an interaction — updating Score or properties, triggering visual effects on objects, changing movement speed, or revealing new UI!'}
-        </p>
-
-        <div className="relative rounded-xl bg-[#38BDF8]/12 border border-[#38BDF8]/35 px-3 py-2 text-[11px] text-[#BAE6FD] leading-relaxed">
-          {isZh
-            ? '入口提示：留意画板上方闪烁的「+」按钮，以后想添加更多 Outcome 卡片都可以从那里创建。'
-            : 'Where it comes from: Click the glowing "+" button in the top toolbar above anytime to create more Outcome cards.'}
-        </div>
-
-        <div className="relative flex items-center justify-end pt-1">
-          <button
-            type="button"
-            onClick={onAcknowledgeOutcomeCard}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0F172A] text-xs font-bold transition-colors cursor-pointer"
-          >
-            <span>{isZh ? '知道了，去连线' : 'Got it, connect it'}</span>
-            <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          </button>
-        </div>
-      </CardAnchoredToolShell>
     );
   }
 
@@ -3253,63 +2749,6 @@ export function FloatingGuidance({
   }
 
   // =========================================================================
-  // 工具卡 · Step 8I: Unlock Arrow Condition Tool! (Anchored to arrow!)
-  // =========================================================================
-  if (phase === 'condition-unlocked') {
-    return (
-      <CardAnchoredToolShell
-        targetSelector={focusedEdgeId ? `[data-guidance-edge-id="${focusedEdgeId}"]` : null}
-        tone="tool"
-        showTargetRing={true}
-        width={396}
-        ariaLabel={isZh ? '箭头条件工具说明' : 'Arrow Condition Guide'}
-      >
-        <div className="relative flex items-start justify-between gap-2.5">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-xl bg-[#38BDF8]/18 border border-[#38BDF8]/40 text-[#38BDF8] flex items-center justify-center shrink-0">
-              <Wrench className="w-4 h-4" aria-hidden="true" />
-            </div>
-            <h3 className="font-display text-sm font-bold text-white leading-snug pt-0.5">
-              {isZh ? '恭喜你解锁了 Condition（触发条件）！' : 'You unlocked Arrow Conditions!'}
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onSkip}
-            aria-label={isZh ? '关闭引导' : 'Close guide'}
-            className="w-6 h-6 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-        </div>
-
-        <p className="relative text-[12px] text-[#CBD5E1] leading-relaxed">
-          {isZh
-            ? '给实线箭头加上条件后，结果就不再乱触发了！无条件箭头会“立刻触发”，而有条件箭头只会在你指定的事件（如碰到、攻击击中、格挡住、成功躲过）或属性规则（如 Score ≥ 30）真正满足时才触发。'
-            : 'With a Condition on a solid arrow, your game becomes smart! Unconditional arrows fire every time, while conditional arrows wait until your exact Event (Touches, Attack Hits, Blocks, Dodges) or Property rule (like Score ≥ 30) actually happens.'}
-        </p>
-
-        <div className="relative rounded-xl bg-[#38BDF8]/12 border border-[#38BDF8]/35 px-3 py-2 text-[11px] text-[#BAE6FD] leading-relaxed">
-          {isZh
-            ? '操作口诀：左键点连线切换「虚线 / 实线」，右键点实线箭头编辑「触发条件 (Condition)」！'
-            : 'Quick rule: Left-click a line to switch Dashed / Solid, and right-click a solid arrow anytime to edit its Condition!'}
-        </div>
-
-        <div className="relative flex items-center justify-end pt-1">
-          <button
-            type="button"
-            onClick={onAcknowledgeConditionTool}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0F172A] text-xs font-bold transition-colors cursor-pointer"
-          >
-            <span>{isZh ? '知道了，去挑战目标！' : 'Got it, play for real!'}</span>
-            <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          </button>
-        </div>
-      </CardAnchoredToolShell>
-    );
-  }
-
-  // =========================================================================
   // 引导卡 · Step 8J: Final Conditional Play Test (Trigger real Outcome 3 times!)
   // =========================================================================
   if (phase === 'play-test-final') {
@@ -3535,6 +2974,104 @@ export function FloatingGuidance({
             </button>
             <button
               type="button"
+              onClick={onProceedToToolHelpTip}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#14244B] hover:bg-[#1E3468] text-white text-xs font-bold transition-colors cursor-pointer"
+            >
+              <span>{isZh ? '下一步' : 'Next'}</span>
+              <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // 引导卡 · Pre-Finale Tip: Hover over tool names & buttons to see what they do!
+  // =========================================================================
+  if (phase === 'tool-help-tip') {
+    const toolAreas = [
+      isZh ? '我的素材 (My Game Assets)' : 'My Game Assets',
+      isZh ? '画板顶部工具图标与目录' : 'Board Toolbar & Directory',
+      isZh ? '试玩 (Play)' : 'Play',
+      isZh ? '编辑舞台 (Edit Stage)' : 'Edit Stage',
+    ];
+
+    return (
+      <div className="pointer-events-none absolute inset-0 z-[55] flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-label={isZh ? '悬停查看工具说明' : 'Hover Tool Names for Info'}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="pointer-events-auto w-full max-w-[465px] bg-[#FFFDF7] rounded-2xl border-2 border-[#FCD34D] shadow-[0_24px_64px_rgba(20,36,75,0.26)] ring-4 ring-[#FBC53D]/30 p-5 space-y-4"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              {!catError && (
+                <img
+                  src="/assets/aistudio/image_3fb512a9.png"
+                  alt={COPY[lang].catAlt}
+                  referrerPolicy="no-referrer"
+                  onError={() => setCatError(true)}
+                  className="w-11 h-11 object-contain mix-blend-multiply shrink-0 select-none"
+                />
+              )}
+              <div className="min-w-0">
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#E0F2FE] text-[#0369A1] text-[10.5px] font-bold mb-1.5">
+                  <Sparkles className="w-3 h-3" aria-hidden="true" />
+                  <span>{isZh ? '小贴士 · 悬停解锁工具说明' : 'Quick Tip · Hover Tool Names'}</span>
+                </span>
+                <h2 className="font-display text-base font-bold text-[#14244B] leading-snug">
+                  {isZh
+                    ? '想知道各个工具怎么用？把鼠标悬停在对应工具名称上就行！'
+                    : 'Want to know what a tool does? Just hover over its name!'}
+                </h2>
+                <p className="mt-1.5 text-[12px] text-[#475569] leading-relaxed">
+                  {isZh
+                    ? '把鼠标移到各个区域标题（如「我的素材」「试玩」「编辑舞台」）、素材分类或画板顶部任意图标上停一下，就会浮现对应的作用与使用方式。现在就可以把鼠标移到高亮的标题名称上试试看！'
+                    : 'Hover your mouse over any panel title ("My Game Assets", "Play", "Edit Stage"), asset category, or toolbar icon to reveal its purpose and how to use it. Try hovering the highlighted titles right now!'}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onSkip}
+              aria-label={isZh ? '暂时收起引导' : 'Pause guide'}
+              className="w-7 h-7 rounded-lg text-[#94A3B8] hover:text-[#14244B] hover:bg-[#FEF3C7]/60 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5 text-[11px] font-semibold text-[#14244B]">
+            {toolAreas.map((label, idx) => (
+              <div
+                key={idx}
+                className="px-2.5 py-1.5 rounded-lg bg-white border border-[#BAE6FD] flex items-center gap-1.5"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-[#38BDF8] shrink-0" aria-hidden="true" />
+                <span className="truncate">{label}</span>
+              </div>
+            ))}
+          </div>
+
+          <p className="text-[11px] text-[#64748B] leading-relaxed">
+            {isZh
+              ? '提示：右上角的「新手引导」按钮会自动记住进度，随时可以回来继续或重温。'
+              : 'Tip: The Tutorial button in the top-right bar saves your progress so you can pause or revisit anytime.'}
+          </p>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <button
+              type="button"
+              onClick={onCompleteStep}
+              className="text-[11px] font-semibold text-[#64748B] hover:text-[#14244B] cursor-pointer"
+            >
+              {isZh ? '跳过直接创作' : 'Skip & create'}
+            </button>
+            <button
+              type="button"
               onClick={onProceedToNorthStar}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#14244B] hover:bg-[#1E3468] text-white text-xs font-bold transition-colors cursor-pointer"
             >
@@ -3589,8 +3126,8 @@ export function FloatingGuidance({
 
           <button
             type="button"
-            onClick={onCompleteStep}
-            aria-label={isZh ? '关闭引导' : 'Close guide'}
+            onClick={onSkip}
+            aria-label={isZh ? '暂时收起引导' : 'Pause guide'}
             className="w-7 h-7 rounded-lg text-[#94A3B8] hover:text-[#14244B] hover:bg-[#FEF3C7]/60 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" aria-hidden="true" />

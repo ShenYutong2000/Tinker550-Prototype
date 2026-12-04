@@ -4,6 +4,7 @@ import type { AssetItem, AssetSubFolder, MediaAssetEntry } from './asset-library
 import type { StateVariable } from './properties/stateModel';
 import type { BoardComboFrame, BoardEdge, BoardNode } from './design-board/studioModel';
 import type { VisualEffectType } from './asset-library/effects/visualEffectsModel';
+import type { GuidanceProgressState } from './guidance/FloatingGuidance';
 
 export interface SavedGameProject {
   id: string;
@@ -19,6 +20,8 @@ export interface SavedGameProject {
   unlockedVisualEffects: VisualEffectType[];
   /** Optional player-authored "North Star" game feeling / experience goal */
   gameFeeling?: string;
+  /** Saved step-by-step interactive tutorial progress */
+  guidanceProgress?: GuidanceProgressState;
   scenes?: Scene[];
 }
 
